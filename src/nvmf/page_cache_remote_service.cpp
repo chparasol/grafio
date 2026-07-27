@@ -467,6 +467,7 @@ void PageCacheRemoteService::attach_page_cache(page_cache_t* page_cache)
                                            cooperative_bounce_jobs_,
                                            cooperative_bounce_job_count_,
                                            rings_->queue_count(),
+                                           ns_info_.sector_size,
                                            page_cache_buffer_id(),
                                            opts_.enable_gpu_direct ? 0 :
                                                (opts_.enable_cooperative_gpu_bounce ?
@@ -567,9 +568,19 @@ void PageCacheRemoteService::initialize(const PageCacheRemoteServiceOpts& opts)
         throw error("PageCacheRemoteService::initialize: namespace info unavailable");
     }
 
+    if (ns_info_.sector_size == 0) {
+        destroy();
+        throw error("PageCacheRemoteService::initialize: namespace sector_size is zero");
+    }
+
     if (opts_.page_size % ns_info_.sector_size != 0) {
         destroy();
         throw error("PageCacheRemoteService::initialize: page_size must align to sector_size");
+    }
+
+    if (opts_.page_size / ns_info_.sector_size > UINT32_MAX) {
+        destroy();
+        throw error("PageCacheRemoteService::initialize: blocks per request exceed uint32_t");
     }
 
     rc = buffer_registry_create(&buffers_);

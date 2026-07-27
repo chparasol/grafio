@@ -48,7 +48,7 @@ struct Settings
     size_t queueDepth;
     size_t numQueues;
     size_t pageSize;
-    uint64_t numBlks;
+    uint64_t datasetPages;
     uint64_t totalBytes;
     bool random;
     uint64_t accessType;
@@ -403,7 +403,7 @@ void Settings::parseArguments(int argc, char** argv)
         {'b', OptionPtr(new Range(blkSize, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "blk_size", "CUDA thread block size", "64"))},
         {'d', OptionPtr(new Range(queueDepth, 2, 65536, "queue_depth", "queue depth per queue", "16"))},
         {'q', OptionPtr(new Range(numQueues, 1, 65536, "num_queues", "number of queues per controller", "1"))},
-        {'e', OptionPtr(new Range(numBlks, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "num_blks", "number of pages in backing array", "2097152"))},
+        {'e', OptionPtr(new Range(datasetPages, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "dataset_pages", "number of page-sized positions in the backing dataset", "2097152"))},
         {'z', OptionPtr(new Range(totalBytes, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "total_bytes", "required total logical bytes to transfer", "required"))},
         {'r', OptionPtr(new Option<bool>(random, "bool", "random", "if true the random access benchmark runs, if false the sequential access benchmark runs", "true"))},
         //{'o', OptionPtr(new Option<const char*>(output, "path", "output", "output read data to file"))},
@@ -512,7 +512,7 @@ Settings::Settings()
     queueDepth = 16;
     numQueues = 1;
     pageSize = 4096;
-    numBlks = 2097152;
+    datasetPages = 2097152;
     totalBytes = 0;
     random = true;
     accessType = READ;

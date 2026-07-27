@@ -11,7 +11,7 @@ PAGES="${PAGES:-${THREADS}}"
 BLOCK_SIZE="${BLOCK_SIZE:-64}"
 QUEUE_DEPTH="${QUEUE_DEPTH:-64}"
 NUM_QUEUES="${NUM_QUEUES:-4}"
-NUM_BLOCKS="${NUM_BLOCKS:-4194304}"
+DATASET_PAGES="${DATASET_PAGES:-4194304}"
 TOTAL_BYTES="${TOTAL_BYTES:-$((THREADS * 4096))}"
 
 if [[ -z "${TRID}" ]]; then
@@ -35,7 +35,7 @@ fi
   -b "${BLOCK_SIZE}" \
   -d "${QUEUE_DEPTH}" \
   -q "${NUM_QUEUES}" \
-  -e "${NUM_BLOCKS}" \
+  --dataset_pages="${DATASET_PAGES}" \
   -z "${TOTAL_BYTES}" \
   -r true \
   -o 0 \

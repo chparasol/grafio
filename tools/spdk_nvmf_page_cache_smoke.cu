@@ -558,6 +558,7 @@ main(int argc, char **argv)
                                           nullptr,
                                           0,
                                           1,
+                                          ns_info.sector_size,
                                           PAGE_CACHE_BUFFER_ID);
         range->sync_cache_view();
         cuda_err_chk(cudaMemcpy(array->adt.d_ranges,

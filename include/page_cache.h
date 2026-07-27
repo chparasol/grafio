@@ -559,6 +559,8 @@ struct page_cache_d_t {
     uint32_t remote_buffer_id;
     uint32_t remote_queue_pair_count;
     uint32_t remote_flags;
+    uint32_t local_sector_size;
+    uint32_t remote_sector_size;
     GpuRingView* remote_request_rings;
     GpuRingView* remote_completion_rings;
     GpuRingView* remote_bounce_ack_rings;
@@ -814,11 +816,9 @@ uint32_t page_cache_remote_queue(const page_cache_d_t* pc, const uint32_t queue_
 __forceinline__
 __device__
 uint32_t page_cache_remote_retry_queue(const page_cache_d_t* pc,
-                                       const uint32_t queue_index,
                                        const uint64_t hash_key,
                                        const uint32_t retry_index) {
     uint32_t queue_count;
-    uint32_t base_queue;
     uint64_t mixed;
 
     if (pc == nullptr || pc->remote_queue_pair_count == 0) {
@@ -826,13 +826,12 @@ uint32_t page_cache_remote_retry_queue(const page_cache_d_t* pc,
     }
 
     queue_count = pc->remote_queue_pair_count;
-    base_queue = page_cache_remote_queue(pc, queue_index);
     if (queue_count == 1) {
-        return base_queue;
+        return 0;
     }
 
     mixed = page_cache_mix64(hash_key ^ ((uint64_t)retry_index * 0x9e3779b97f4a7c15ULL));
-    return (base_queue + (uint32_t)(mixed % queue_count)) % queue_count;
+    return (uint32_t)(mixed % queue_count);
 }
 
 __forceinline__
@@ -899,7 +898,7 @@ uint32_t page_cache_select_queue(const page_cache_d_t* pc,
 __forceinline__
 __device__
 uint64_t page_cache_remote_byte_size(const page_cache_d_t* pc, const uint64_t n_blocks) {
-    return n_blocks * (pc->page_size / pc->n_blocks_per_page);
+    return n_blocks * pc->remote_sector_size;
 }
 
 __forceinline__
@@ -1476,7 +1475,6 @@ int page_cache_remote_issue_request(page_cache_d_t* pc,
 
         remote_queue =
             page_cache_remote_retry_queue(pc,
-                                          queue_index,
                                           starting_lba ^ (uint64_t)pc_entry ^
                                           page_cache_remote_progress_thread_tag(),
                                           retry_index);
@@ -2641,6 +2639,8 @@ struct page_cache_t {
         pdt.remote_buffer_id = 0;
         pdt.remote_queue_pair_count = 0;
         pdt.remote_flags = 0;
+        pdt.remote_sector_size = 0;
+        pdt.n_blocks_per_page = pdt.page_size / pdt.local_sector_size;
         pdt.remote_request_rings = nullptr;
           pdt.remote_completion_rings = nullptr;
           pdt.remote_bounce_ack_rings = nullptr;
@@ -2679,13 +2679,22 @@ struct page_cache_t {
                                     GpuBounceCopyJob* d_bounce_jobs,
                                     uint32_t bounce_job_count,
                                     uint32_t queue_pair_count,
+                                    uint32_t sector_size,
                                     uint32_t buffer_id,
                                     uint32_t flags = 0,
                                     GpuRemoteQueueStatus* d_queue_status = nullptr) {
+        if (sector_size == 0) {
+            throw error("page_cache_t: remote sector_size must be non-zero");
+        }
+        if (pdt.page_size % sector_size != 0) {
+            throw error("page_cache_t: page_size must align to remote sector_size");
+        }
         pdt.io_backend = PAGE_CACHE_IO_BACKEND_REMOTE_RING;
         pdt.remote_buffer_id = buffer_id;
         pdt.remote_queue_pair_count = queue_pair_count;
         pdt.remote_flags = flags;
+        pdt.remote_sector_size = sector_size;
+        pdt.n_blocks_per_page = pdt.page_size / sector_size;
         pdt.remote_request_rings = d_request_rings;
         pdt.remote_completion_rings = d_completion_rings;
         pdt.remote_bounce_ack_rings = d_bounce_ack_rings;
@@ -2914,6 +2923,8 @@ struct page_cache_t {
         pdt.remote_buffer_id = 0;
         pdt.remote_queue_pair_count = 0;
         pdt.remote_flags = 0;
+        pdt.local_sector_size = ctrl.blk_size;
+        pdt.remote_sector_size = 0;
         pdt.remote_request_rings = nullptr;
         pdt.remote_completion_rings = nullptr;
         pdt.remote_bounce_ack_rings = nullptr;
@@ -2931,7 +2942,7 @@ struct page_cache_t {
                                 sizeof(*pdt.remote_bounce_worker_blocks_done)));
         d_ctrls_buff = createBuffer(pdt.n_ctrls * sizeof(Controller*), cudaDevice);
         pdt.d_ctrls = (Controller**) d_ctrls_buff.get();
-        pdt.n_blocks_per_page = (ps/ctrl.blk_size);
+        pdt.n_blocks_per_page = (ps/pdt.local_sector_size);
         pdt.n_cachelines_for_states = np/STATES_PER_CACHELINE;
         for (size_t k = 0; k < pdt.n_ctrls; k++)
             cuda_err_chk(cudaMemcpy(pdt.d_ctrls+k, &(ctrls[k]->d_ctrl_ptr), sizeof(Controller*), cudaMemcpyHostToDevice));

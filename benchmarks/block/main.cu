@@ -206,23 +206,26 @@ void sequential_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t r
 
 
     if (tid < active_threads) {
-        uint64_t n_blocks = req_size >> ctrls[ctrl]->d_qps[queue].block_size_log; /// ctrls[ctrl].ns.lba_data_size;;
+        QueuePair* qp = (ctrls[ctrl]->d_qps) + queue;
+        uint32_t sector_size = page_cache_uses_remote_ring(pc) ?
+                               pc->remote_sector_size :
+                               qp->block_size;
+        uint64_t n_blocks = req_size / sector_size;
         uint8_t opcode;
         for (uint64_t request_id = tid;
              request_id < target_ops;
              request_id += active_threads) {
-            uint64_t start_block = (request_id * req_size) >>
-                                   ctrls[ctrl]->d_qps[queue].block_size_log;
+            uint64_t start_block = (request_id * (uint64_t)req_size) / sector_size;
             if (access_type == MIXED) {
                 opcode = access_type_assignment[request_id];
-                submit_page_access(pc, (ctrls[ctrl]->d_qps)+(queue), queue, start_block, n_blocks, tid, opcode);
+                submit_page_access(pc, qp, queue, start_block, n_blocks, tid, opcode);
             }
             else if (access_type == READ) {
-                submit_page_read(pc, (ctrls[ctrl]->d_qps)+(queue), queue, start_block, n_blocks, tid);
+                submit_page_read(pc, qp, queue, start_block, n_blocks, tid);
 
             }
             else {
-                submit_page_write(pc, (ctrls[ctrl]->d_qps)+(queue), queue, start_block, n_blocks, tid);
+                submit_page_write(pc, qp, queue, start_block, n_blocks, tid);
             }
             atomicAdd(req_count, 1ULL);
         }
@@ -262,23 +265,27 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t req_s
 
 
     if (tid < active_threads) {
-        uint64_t n_blocks = req_size >> ctrls[ctrl]->d_qps[queue].block_size_log; /// ctrls[ctrl].ns.lba_data_size;;
+        QueuePair* qp = (ctrls[ctrl]->d_qps) + queue;
+        uint32_t sector_size = page_cache_uses_remote_ring(pc) ?
+                               pc->remote_sector_size :
+                               qp->block_size;
+        uint64_t n_blocks = req_size / sector_size;
         uint8_t opcode;
         for (uint64_t request_id = tid;
              request_id < target_ops;
              request_id += active_threads) {
-            uint64_t start_block = (assignment[request_id] * req_size) >>
-                                   ctrls[ctrl]->d_qps[queue].block_size_log;
+            uint64_t start_block =
+                (assignment[request_id] * (uint64_t)req_size) / sector_size;
             if (access_type == MIXED) {
                 opcode = access_type_assignment[request_id];
-                submit_page_access(pc, (ctrls[ctrl]->d_qps)+(queue), queue, start_block, n_blocks, tid, opcode);
+                submit_page_access(pc, qp, queue, start_block, n_blocks, tid, opcode);
             }
             else if (access_type == READ) {
-                submit_page_read(pc, (ctrls[ctrl]->d_qps)+(queue), queue, start_block, n_blocks, tid);
+                submit_page_read(pc, qp, queue, start_block, n_blocks, tid);
 
             }
             else {
-                submit_page_write(pc, (ctrls[ctrl]->d_qps)+(queue), queue, start_block, n_blocks, tid);
+                submit_page_write(pc, qp, queue, start_block, n_blocks, tid);
             }
             atomicAdd(req_count, 1ULL);
         }
@@ -386,8 +393,8 @@ int main(int argc, char** argv) {
         if (target_ops == 0) {
             throw error("target request count must be non-zero");
         }
-        if (target_ops > settings.numBlks) {
-            throw error("target request count exceeds num_blks; increase --num_blks or reduce --total_bytes");
+        if (target_ops > settings.datasetPages) {
+            throw error("target request count exceeds dataset_pages; increase --dataset_pages or reduce --total_bytes");
         }
         if (target_ops > std::numeric_limits<uint64_t>::max() / page_size) {
             throw error("target request bytes overflow uint64_t");
@@ -459,8 +466,8 @@ int main(int argc, char** argv) {
         //QueuePair* d_qp;
         page_cache_d_t* d_pc = (page_cache_d_t*) (h_pc.d_pc_ptr);
         #define TYPE uint64_t
-        uint64_t n_blocks = settings.numBlks;
-        //uint64_t t_size = n_blocks * sizeof(TYPE);
+        uint64_t dataset_pages = settings.datasetPages;
+        //uint64_t t_size = dataset_pages * sizeof(TYPE);
 
         // range_t<uint64_t> h_range((uint64_t)0, (uint64_t)n_elems, (uint64_t)0, (uint64_t)(t_size/page_size), (uint64_t)0, (uint64_t)page_size, &h_pc, settings.cudaDevice);
         // range_t<uint64_t>* d_range = (range_t<uint64_t>*) h_range.d_range_ptr;
@@ -491,7 +498,7 @@ int main(int argc, char** argv) {
                 throw error("failed to allocate random request assignments");
             }
             for (uint64_t i = 0; i < target_ops; i++)
-                assignment[i] = rand() % (n_blocks);
+                assignment[i] = rand() % dataset_pages;
 
 
             cuda_err_chk(cudaMalloc(&d_assignment, target_ops*sizeof(uint64_t)));
