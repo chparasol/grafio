@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SPDK_ROOT="${SPDK_ROOT:-}"
+NVCC="${NVCC:-nvcc}"
+CXX="${CXX:-c++}"
+OUTPUT="${ROOT_DIR}/build/bin/spdk-nvmf-gpu-direct-probe"
+OBJDIR="${ROOT_DIR}/build/obj/spdk_nvmf_gpu_direct_probe"
+NVCC_COMMON_FLAGS=(-std=c++17 -O2 -diag-suppress=1717)
+
+if [[ -z "${SPDK_ROOT}" ]]; then
+  echo "SPDK_ROOT is not set."
+  echo "Example: SPDK_ROOT=/path/to/spdk-25.09 ${BASH_SOURCE[0]}"
+  exit 1
+fi
+
+PKGCONFIG_DIR="${SPDK_ROOT}/build/lib/pkgconfig"
+if [[ ! -d "${PKGCONFIG_DIR}" ]]; then
+  echo "Missing ${PKGCONFIG_DIR}."
+  echo "Build SPDK first, for example:"
+  echo "  cd \"${SPDK_ROOT}\""
+  echo "  ./configure --with-rdma"
+  echo "  make -j"
+  exit 1
+fi
+
+CUDA_BIN_DIR="$(cd "$(dirname "$(command -v "${NVCC}")")" && pwd)"
+CUDA_ROOT="${CUDA_ROOT:-$(cd "${CUDA_BIN_DIR}/.." && pwd)}"
+if [[ -d "${CUDA_ROOT}/lib64" ]]; then
+  CUDA_LIBDIR="${CUDA_ROOT}/lib64"
+elif [[ -d "${CUDA_ROOT}/targets/x86_64-linux/lib" ]]; then
+  CUDA_LIBDIR="${CUDA_ROOT}/targets/x86_64-linux/lib"
+else
+  echo "Unable to locate CUDA runtime library directory under ${CUDA_ROOT}."
+  exit 1
+fi
+
+mkdir -p "$(dirname "${OUTPUT}")"
+mkdir -p "${OBJDIR}"
+
+SPDK_CFLAGS="$(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --cflags spdk_nvme spdk_env_dpdk)"
+SPDK_LIBS="$(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --libs --static spdk_nvme spdk_env_dpdk)"
+SYS_LIBS="$(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --libs --static spdk_syslibs)"
+SPDK_LIBDIRS="$(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --libs-only-L --static spdk_nvme spdk_env_dpdk)"
+SPDK_LIBS_NO_NVME="${SPDK_LIBS//-lspdk_nvme/}"
+SPDK_LIBS_NO_NVME="${SPDK_LIBS_NO_NVME//-pthread/}"
+SYS_LIBS="${SYS_LIBS//-pthread/}"
+PROJECT_CFLAGS="-I${ROOT_DIR}/include"
+GDR_LIBDIR="${GDR_LIBDIR:-/usr/local/lib}"
+
+HOST_LINKER_ARGS=()
+for libdir_flag in ${SPDK_LIBDIRS}; do
+  if [[ "${libdir_flag}" == -L* ]]; then
+    libdir="${libdir_flag#-L}"
+    HOST_LINKER_ARGS+=("-Wl,-rpath,${libdir}")
+  fi
+done
+
+HOST_LINKER_ARGS+=("-Wl,-rpath,${SPDK_ROOT}/build/lib")
+HOST_LINKER_ARGS+=("-Wl,-rpath,${CUDA_LIBDIR}")
+HOST_LINKER_ARGS+=("-Wl,-rpath,${GDR_LIBDIR}")
+
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/src/nvmf/spdk_initiator_context.c" \
+  -o "${OBJDIR}/spdk_initiator_context.o"
+
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/src/nvmf/buffer_registry.c" \
+  -o "${OBJDIR}/buffer_registry.o"
+
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/src/nvmf/bridge_queue_pair.c" \
+  -o "${OBJDIR}/bridge_queue_pair.o"
+
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/src/nvmf/descriptor_ring.c" \
+  -o "${OBJDIR}/descriptor_ring.o"
+
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/src/nvmf/gpu_direct_backend.c" \
+  -o "${OBJDIR}/gpu_direct_backend.o"
+
+"${NVCC}" "${NVCC_COMMON_FLAGS[@]}" \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/tools/spdk_nvmf_gpu_direct_probe.cu" \
+  -o "${OBJDIR}/spdk_nvmf_gpu_direct_probe.o"
+
+"${CXX}" -std=c++17 -O2 \
+  -o "${OUTPUT}" \
+  "${OBJDIR}/spdk_nvmf_gpu_direct_probe.o" \
+  "${OBJDIR}/spdk_initiator_context.o" \
+  "${OBJDIR}/buffer_registry.o" \
+  "${OBJDIR}/bridge_queue_pair.o" \
+  "${OBJDIR}/descriptor_ring.o" \
+  "${OBJDIR}/gpu_direct_backend.o" \
+  -pthread \
+  -lpthread \
+  -L"${CUDA_LIBDIR}" \
+  -L"${GDR_LIBDIR}" \
+  "${HOST_LINKER_ARGS[@]}" \
+  -Wl,--whole-archive "${SPDK_ROOT}/build/lib/libspdk_nvme.a" -Wl,--no-whole-archive \
+  -Wl,--start-group \
+  ${SPDK_LIBS_NO_NVME} \
+  ${SYS_LIBS} \
+  -lgdrapi \
+  -lcudart \
+  -lm \
+  -Wl,--end-group
+
+echo "Built ${OUTPUT}"

@@ -1,0 +1,57 @@
+# Ignore every file by default.
+*
+
+# Allow Git to traverse directories so the file allowlist below can apply
+# at any depth. Git does not track directories by themselves.
+!*/
+
+# Repository configuration.
+!.gitignore
+
+# C source and header files.
+!*.c
+!*.h
+
+# C++ source and header files.
+!*.cc
+!*.cpp
+!*.cxx
+!*.hh
+!*.hpp
+!*.ipp
+!*.inc
+
+# CUDA source and header files.
+!*.cu
+!*.cuh
+
+# CMake and Make build configuration.
+!CMakeLists.txt
+!*.cmake
+!Makefile
+!Makefile.in
+
+# Stable build, benchmark, and run scripts.
+!scripts/*.sh
+!scripts/*.py
+!benchmarks/*.sh
+!benchmarks/*.py
+!benchmarks/**/*.sh
+!benchmarks/**/*.py
+
+# Basic project documentation and licensing.
+!/README.md
+!/LICENSE
+!/CONTRIBUTING.md
+
+# Never track generated build trees, even if they contain generated source.
+build/
+build-*/
+cmake-build-*/
+**/CMakeFiles/
+
+# Do not track the bundled third-party freestanding source or its submodules.
+include/freestanding/
+
+# GitHub issue and pull-request metadata is not used by this repository.
+.github/
