@@ -632,6 +632,12 @@ struct PageCacheRemoteDebugCounters {
     uint64_t progress_gate_skip_count;
 };
 
+struct RemotePageCacheConfig {
+    uint32_t sector_size;
+    uint32_t queue_count;
+    uint32_t max_outstanding;
+};
+
 /* Bounce completion polling must leave progress windows for concurrent H2D. */
 static constexpr uint32_t PAGE_CACHE_REMOTE_F_BOUNCE_COPY = 1u << 0;
 static constexpr uint32_t PAGE_CACHE_REMOTE_F_COOPERATIVE_BOUNCE = 1u << 1;
@@ -2423,6 +2429,7 @@ struct page_cache_t {
 
     DmaPtr pages_dma;
     DmaPtr prp_list_dma;
+    BufferPtr remote_pages_buf;
     BufferPtr prp1_buf;
     BufferPtr prp2_buf;
     BufferPtr cache_pages_buf;
@@ -2635,6 +2642,9 @@ struct page_cache_t {
     }
 
     void use_local_backend() {
+        if (pdt.local_sector_size == 0 || pdt.d_ctrls == nullptr || pdt.n_ctrls == 0) {
+            throw error("page_cache_t: remote-only cache cannot use the local backend");
+        }
         pdt.io_backend = PAGE_CACHE_IO_BACKEND_LOCAL_NVME;
         pdt.remote_buffer_id = 0;
         pdt.remote_queue_pair_count = 0;
@@ -2794,13 +2804,72 @@ struct page_cache_t {
                  const Controller& ctrl,
                  const uint64_t max_range,
                  const std::vector<Controller*>& ctrls,
-                 const uint32_t remote_queue_capacity_hint = 0) {
+                 const uint32_t remote_queue_capacity_hint = 0)
+        : page_cache_t(ps,
+                       np,
+                       cudaDevice,
+                       &ctrl,
+                       max_range,
+                       ctrls,
+                       remote_queue_capacity_hint,
+                       static_cast<uint32_t>(ctrl.queue_depth),
+                       0) {}
+
+    page_cache_t(const uint64_t ps,
+                 const uint64_t np,
+                 const uint32_t cudaDevice,
+                 const uint64_t max_range,
+                 const RemotePageCacheConfig& remote)
+        : page_cache_t(ps,
+                       np,
+                       cudaDevice,
+                       nullptr,
+                       max_range,
+                       std::vector<Controller*>(),
+                       remote.queue_count,
+                       remote.max_outstanding,
+                       remote.sector_size) {}
+
+    page_cache_t(const uint64_t ps,
+                 const uint64_t np,
+                 const uint32_t cudaDevice,
+                 const Controller* ctrl,
+                 const uint64_t max_range,
+                 const std::vector<Controller*>& ctrls,
+                 const uint32_t remote_queue_capacity_hint,
+                 const uint32_t completion_depth_hint,
+                 const uint32_t remote_sector_size) {
+        pdt = {};
+        const bool has_local_controller = ctrl != nullptr;
+        if (ps == 0 || np == 0) {
+            throw error("page_cache_t: page size and page count must be non-zero");
+        }
+        if (has_local_controller && ctrls.empty()) {
+            throw error("page_cache_t: local backend requires at least one controller");
+        }
+        if (!has_local_controller &&
+            (remote_queue_capacity_hint == 0 ||
+             completion_depth_hint == 0 ||
+             remote_sector_size == 0)) {
+            throw error("page_cache_t: remote-only configuration is incomplete");
+        }
+        if (!has_local_controller && ps % remote_sector_size != 0) {
+            throw error("page_cache_t: page_size must align to remote sector_size");
+        }
+        if (np > std::numeric_limits<uint64_t>::max() / ps) {
+            throw error("page_cache_t: cache size overflows uint64_t");
+        }
+
         int device_clock_rate_khz = 0;
+        uint32_t local_queue_capacity = has_local_controller ?
+            static_cast<uint32_t>(ctrl->n_qps) *
+                static_cast<uint32_t>(std::max<size_t>(1, ctrls.size())) :
+            1;
         uint32_t remote_queue_lock_capacity = std::max<uint32_t>(
-            std::max<uint32_t>(1, (uint32_t)ctrl.n_qps * (uint32_t)std::max<size_t>(1, ctrls.size())),
+            std::max<uint32_t>(1, local_queue_capacity),
             remote_queue_capacity_hint);
         uint32_t remote_completion_slot_count =
-            std::max<uint32_t>(512, std::max<uint32_t>(1, ctrl.queue_depth) * 8);
+            std::max<uint32_t>(512, std::max<uint32_t>(1, completion_depth_hint) * 8);
 
         cuda_err_chk(cudaDeviceGetAttribute(&device_clock_rate_khz,
                                             cudaDevAttrClockRate,
@@ -2916,15 +2985,17 @@ struct page_cache_t {
         pdt.remote_queue_lock_capacity = remote_queue_lock_capacity;
         pdt.page_size_minus_1 = ps - 1;
         pdt.n_pages = np;
-        pdt.ctrl_page_size = ctrl.ctrl->page_size;
+        pdt.ctrl_page_size = has_local_controller ? ctrl->ctrl->page_size : ps;
         pdt.n_pages_minus_1 = np - 1;
         pdt.n_ctrls = ctrls.size();
-        pdt.io_backend = PAGE_CACHE_IO_BACKEND_LOCAL_NVME;
+        pdt.io_backend = has_local_controller ?
+            PAGE_CACHE_IO_BACKEND_LOCAL_NVME :
+            PAGE_CACHE_IO_BACKEND_REMOTE_RING;
         pdt.remote_buffer_id = 0;
         pdt.remote_queue_pair_count = 0;
         pdt.remote_flags = 0;
-        pdt.local_sector_size = ctrl.blk_size;
-        pdt.remote_sector_size = 0;
+        pdt.local_sector_size = has_local_controller ? ctrl->blk_size : 0;
+        pdt.remote_sector_size = has_local_controller ? 0 : remote_sector_size;
         pdt.remote_request_rings = nullptr;
         pdt.remote_completion_rings = nullptr;
         pdt.remote_bounce_ack_rings = nullptr;
@@ -2940,12 +3011,24 @@ struct page_cache_t {
         cuda_err_chk(cudaMemset(pdt.remote_bounce_worker_blocks_done,
                                 0,
                                 sizeof(*pdt.remote_bounce_worker_blocks_done)));
-        d_ctrls_buff = createBuffer(pdt.n_ctrls * sizeof(Controller*), cudaDevice);
-        pdt.d_ctrls = (Controller**) d_ctrls_buff.get();
-        pdt.n_blocks_per_page = (ps/pdt.local_sector_size);
+        if (has_local_controller) {
+            d_ctrls_buff = createBuffer(pdt.n_ctrls * sizeof(Controller*), cudaDevice);
+            pdt.d_ctrls = (Controller**) d_ctrls_buff.get();
+        } else {
+            pdt.d_ctrls = nullptr;
+        }
+        pdt.n_blocks_per_page = ps / (has_local_controller ?
+                                      pdt.local_sector_size :
+                                      pdt.remote_sector_size);
         pdt.n_cachelines_for_states = np/STATES_PER_CACHELINE;
-        for (size_t k = 0; k < pdt.n_ctrls; k++)
-            cuda_err_chk(cudaMemcpy(pdt.d_ctrls+k, &(ctrls[k]->d_ctrl_ptr), sizeof(Controller*), cudaMemcpyHostToDevice));
+        if (has_local_controller) {
+            for (size_t k = 0; k < pdt.n_ctrls; k++) {
+                cuda_err_chk(cudaMemcpy(pdt.d_ctrls+k,
+                                        &(ctrls[k]->d_ctrl_ptr),
+                                        sizeof(Controller*),
+                                        cudaMemcpyHostToDevice));
+            }
+        }
         //n_ctrls = ctrls.size();
         //d_ctrls_buff = createBuffer(n_ctrls * sizeof(Controller*), cudaDevice);
         //d_ctrls = (Controller**) d_ctrls_buff.get();
@@ -2993,13 +3076,20 @@ struct page_cache_t {
         h_ranges_dists = new data_dist_t[max_range];
 
         uint64_t cache_size = ps*np;
-        this->pages_dma = createDma(ctrl.ctrl, NVM_PAGE_ALIGN(cache_size, 1UL << 16), cudaDevice);
+        if (!has_local_controller) {
+            remote_pages_buf = createBuffer(cache_size, cudaDevice);
+            pdt.base_addr = static_cast<uint8_t*>(remote_pages_buf.get());
+            pdt.prp1 = nullptr;
+            pdt.prp2 = nullptr;
+            pdt.prps = false;
+        } else {
+        this->pages_dma = createDma(ctrl->ctrl, NVM_PAGE_ALIGN(cache_size, 1UL << 16), cudaDevice);
         pdt.base_addr = (uint8_t*) this->pages_dma.get()->vaddr;
-        const uint32_t uints_per_page = ctrl.ctrl->page_size / sizeof(uint64_t);
-        if ((pdt.page_size > (ctrl.ctrl->page_size * uints_per_page)) || (np == 0) || (pdt.page_size < ctrl.ns.lba_data_size))
+        const uint32_t uints_per_page = ctrl->ctrl->page_size / sizeof(uint64_t);
+        if ((pdt.page_size > (ctrl->ctrl->page_size * uints_per_page)) || (np == 0) || (pdt.page_size < ctrl->ns.lba_data_size))
             throw error(string("page_cache_t: Can't have such page size or number of pages"));
         if (ps <= this->pages_dma.get()->page_size) {
-            uint64_t how_many_in_one = ctrl.ctrl->page_size/ps;
+            uint64_t how_many_in_one = ctrl->ctrl->page_size/ps;
             this->prp1_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp1 = (uint64_t*) this->prp1_buf.get();
             uint64_t* temp = new uint64_t[how_many_in_one *  this->pages_dma.get()->n_ioaddrs];
@@ -3044,8 +3134,8 @@ struct page_cache_t {
         else {
             this->prp1_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp1 = (uint64_t*) this->prp1_buf.get();
-            uint32_t prp_list_size =  ctrl.ctrl->page_size  * np;
-            this->prp_list_dma = createDma(ctrl.ctrl, NVM_PAGE_ALIGN(prp_list_size, 1UL << 16), cudaDevice);
+            uint32_t prp_list_size =  ctrl->ctrl->page_size  * np;
+            this->prp_list_dma = createDma(ctrl->ctrl, NVM_PAGE_ALIGN(prp_list_size, 1UL << 16), cudaDevice);
             this->prp2_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp2 = (uint64_t*) this->prp2_buf.get();
             uint64_t* temp1 = new uint64_t[np * sizeof(uint64_t)];
@@ -3054,7 +3144,7 @@ struct page_cache_t {
             std::memset(temp1, 0, np * sizeof(uint64_t));
             std::memset(temp2, 0, np * sizeof(uint64_t));
             std::memset(temp3, 0, prp_list_size);
-            uint32_t how_many_in_one = ps /  ctrl.ctrl->page_size ;
+            uint32_t how_many_in_one = ps /  ctrl->ctrl->page_size ;
             for (size_t i = 0; i < np; i++) {
                 temp1[i] = ((uint64_t) this->pages_dma.get()->ioaddrs[i*how_many_in_one]);
                 temp2[i] = ((uint64_t) this->prp_list_dma.get()->ioaddrs[i]);
@@ -3081,6 +3171,7 @@ struct page_cache_t {
             delete temp2;
             delete temp3;
             pdt.prps = true;
+        }
         }
 
 

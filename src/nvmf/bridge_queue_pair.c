@@ -704,6 +704,8 @@ bridge_queue_pair_create(BridgeQueuePair **bridge,
 {
     BridgeQueuePair *new_bridge;
     uint32_t slot_count;
+    uint32_t remote_queue_depth;
+    uint32_t remote_queue_requests;
     int rc;
 
     if (bridge == NULL || initiator == NULL || buffers == NULL) {
@@ -731,6 +733,14 @@ bridge_queue_pair_create(BridgeQueuePair **bridge,
         new_bridge->direct_ops = opts->direct_ops;
     }
     slot_count = (opts != NULL && opts->max_outstanding != 0) ? opts->max_outstanding : 64;
+    remote_queue_depth =
+        (opts != NULL && opts->remote_queue_depth != 0) ? opts->remote_queue_depth : 256;
+    remote_queue_requests =
+        (opts != NULL && opts->remote_queue_requests != 0) ? opts->remote_queue_requests : 512;
+    if (remote_queue_requests < remote_queue_depth || slot_count > remote_queue_depth) {
+        free(new_bridge);
+        return -EINVAL;
+    }
 
     new_bridge->slots = calloc(slot_count, sizeof(*new_bridge->slots));
     if (new_bridge->slots == NULL) {
@@ -758,7 +768,10 @@ bridge_queue_pair_create(BridgeQueuePair **bridge,
         return rc;
     }
 
-    rc = spdk_initiator_context_alloc_io_qpair(initiator, &new_bridge->qpair);
+    rc = spdk_initiator_context_alloc_io_qpair(initiator,
+                                               remote_queue_depth,
+                                               remote_queue_requests,
+                                               &new_bridge->qpair);
     if (rc != 0) {
         bridge_queue_pair_free_copy_handles(new_bridge);
         bridge_queue_pair_free_bounce_buffers(new_bridge);

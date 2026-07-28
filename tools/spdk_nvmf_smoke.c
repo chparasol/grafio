@@ -442,7 +442,10 @@ main(int argc, char **argv)
 		return 1;
 	}
 
-	rc = spdk_initiator_context_alloc_io_qpair(g_app.initiator, &g_app.qpair);
+	rc = spdk_initiator_context_alloc_io_qpair(g_app.initiator,
+						       256,
+						       512,
+						       &g_app.qpair);
 	if (rc != 0) {
 		fprintf(stderr, "spdk_nvme_ctrlr_alloc_io_qpair failed.\n");
 		cleanup();

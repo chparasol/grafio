@@ -200,7 +200,8 @@ main(int argc, char **argv)
     const struct spdk_nvme_ctrlr_data *cdata;
     BridgeQueuePairOpts bridge_opts = {
         .worker_id = 0,
-        .queue_depth = 64,
+        .remote_queue_depth = 256,
+        .remote_queue_requests = 512,
         .max_outstanding = 16,
         .submit_batch = 16,
         .completion_batch = 16,

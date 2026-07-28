@@ -514,6 +514,18 @@ void PageCacheRemoteService::initialize(const PageCacheRemoteServiceOpts& opts)
         throw error("PageCacheRemoteService::initialize: max_outstanding must be non-zero");
     }
 
+    if (opts.remote_queue_depth == 0) {
+        throw error("PageCacheRemoteService::initialize: remote_queue_depth must be non-zero");
+    }
+
+    if (opts.remote_queue_requests < opts.remote_queue_depth) {
+        throw error("PageCacheRemoteService::initialize: remote_queue_requests must be at least remote_queue_depth");
+    }
+
+    if (opts.max_outstanding > opts.remote_queue_depth) {
+        throw error("PageCacheRemoteService::initialize: max_outstanding must not exceed remote_queue_depth");
+    }
+
     if (opts.ring_depth <= opts.max_outstanding) {
         throw error("PageCacheRemoteService::initialize: ring_depth must exceed max_outstanding");
     }
@@ -651,7 +663,8 @@ void PageCacheRemoteService::initialize(const PageCacheRemoteServiceOpts& opts)
         }
 
         bridge_opts.worker_id = i;
-        bridge_opts.queue_depth = opts_.bridge_queue_depth;
+        bridge_opts.remote_queue_depth = opts_.remote_queue_depth;
+        bridge_opts.remote_queue_requests = opts_.remote_queue_requests;
         bridge_opts.max_outstanding = opts_.max_outstanding;
         bridge_opts.submit_batch = opts_.submit_batch;
         bridge_opts.completion_batch = opts_.completion_batch;

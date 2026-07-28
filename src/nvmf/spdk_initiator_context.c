@@ -241,13 +241,25 @@ spdk_initiator_context_validate_range(const struct spdk_initiator_context *ctx,
 
 int
 spdk_initiator_context_alloc_io_qpair(struct spdk_initiator_context *ctx,
+				      uint32_t queue_depth,
+				      uint32_t queue_requests,
 				      struct spdk_nvme_qpair **qpair)
 {
+	struct spdk_nvme_io_qpair_opts opts = {};
+
 	if (ctx == NULL || qpair == NULL || ctx->ctrlr == NULL) {
 		return -EINVAL;
 	}
 
-	*qpair = spdk_nvme_ctrlr_alloc_io_qpair(ctx->ctrlr, NULL, 0);
+	if (queue_depth == 0 || queue_requests < queue_depth) {
+		return -EINVAL;
+	}
+
+	spdk_nvme_ctrlr_get_default_io_qpair_opts(ctx->ctrlr, &opts, sizeof(opts));
+	opts.io_queue_size = queue_depth;
+	opts.io_queue_requests = queue_requests;
+
+	*qpair = spdk_nvme_ctrlr_alloc_io_qpair(ctx->ctrlr, &opts, sizeof(opts));
 	return *qpair == NULL ? -ENOMEM : 0;
 }
 

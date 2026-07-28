@@ -124,7 +124,6 @@ make_remote_service_opts(const Settings& settings,
     opts.mem_size_mb = static_cast<int>(settings.spdkMemSizeMb);
     opts.hugepage_single_segments = settings.spdkHugepageSingleSegments;
     opts.worker_count = remote_worker_count;
-    opts.bridge_queue_depth = queue_depth;
     opts.max_outstanding = scaled_outstanding;
     opts.ring_depth = scaled_ring_depth;
     opts.submit_batch = queue_depth;

@@ -26,7 +26,8 @@ struct PageCacheRemoteServiceOpts {
     bool hugepage_single_segments = false;
     uint32_t ring_depth = 64;
     uint32_t worker_count = 1;
-    uint32_t bridge_queue_depth = 64;
+    uint32_t remote_queue_depth = 256;
+    uint32_t remote_queue_requests = 512;
     uint32_t max_outstanding = 16;
     uint32_t submit_batch = 16;
     uint32_t completion_batch = 16;

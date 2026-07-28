@@ -511,7 +511,8 @@ main(int argc, char **argv)
         bounce_ops.ctx = &copy_ctx;
 
         bridge_opts.worker_id = 0;
-        bridge_opts.queue_depth = 64;
+        bridge_opts.remote_queue_depth = 256;
+        bridge_opts.remote_queue_requests = 512;
         bridge_opts.max_outstanding = 16;
         bridge_opts.submit_batch = 16;
         bridge_opts.completion_batch = 16;

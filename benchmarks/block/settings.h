@@ -58,6 +58,8 @@ struct Settings
     const char*     remoteTrid;
     uint32_t        remoteNsid;
     uint32_t        remoteWorkerCount;
+    uint32_t        remoteQueueDepth;
+    uint32_t        remoteQueueRequests;
     int32_t         spdkShmId;
     uint32_t        spdkMemSizeMb;
     bool            spdkHugepageSingleSegments;
@@ -290,7 +292,7 @@ static string helpString(const string& /*name*/, OptionMap& options)
     ostringstream s;
 
     s << "" << left
-        << setw(16) << "OPTION"
+        << setw(24) << "OPTION"
         << setw(2) << " "
         << setw(16) << "TYPE"
         << setw(10) << "DEFAULT"
@@ -301,7 +303,7 @@ static string helpString(const string& /*name*/, OptionMap& options)
     {
         const auto& opt = optPair.second;
         s << "  " << left
-            << setw(16) << opt->name
+            << setw(24) << opt->name
             << setw(16) << opt->type
             << setw(10) << (opt->defaultValue != nullptr ? opt->defaultValue : "")
             << setw(36) << opt->description
@@ -413,7 +415,9 @@ void Settings::parseArguments(int argc, char** argv)
         {'s', OptionPtr(new Range(ratio, 0, 100, "ratio", "ratio split for % of mixed accesses that are read", "100"))},
         {'R', OptionPtr(new Option<const char*>(remoteTrid, "trid", "remote_trid", "NVMe-oF transport id string"))},
         {'N', OptionPtr(new Option<uint32_t>(remoteNsid, "identifier", "remote_nsid", "remote namespace id", "0"))},
-        {'W', OptionPtr(new Option<uint32_t>(remoteWorkerCount, "count", "remote_workers", "number of remote SPDK workers/qpairs (0=num_queues)", "0"))},
+        {'W', OptionPtr(new Option<uint32_t>(remoteWorkerCount, "count", "remote_workers", "number of remote SPDK workers/qpairs", "4"))},
+        {'D', OptionPtr(new Option<uint32_t>(remoteQueueDepth, "count", "remote_queue_depth", "SPDK NVMe-oF I/O QPair queue depth", "256"))},
+        {'X', OptionPtr(new Option<uint32_t>(remoteQueueRequests, "count", "remote_queue_requests", "SPDK request objects allocated per remote QPair", "512"))},
         {'I', OptionPtr(new Option<int32_t>(spdkShmId, "identifier", "spdk_shm_id", "SPDK shared memory id", "-1"))},
         {'M', OptionPtr(new Option<uint32_t>(spdkMemSizeMb, "count", "spdk_mem_mb", "SPDK memory size in MB", "0"))},
         {'U', OptionPtr(new Option<bool>(spdkHugepageSingleSegments, "bool", "spdk_single_seg", "SPDK hugepage single segments", "false"))},
@@ -521,7 +525,9 @@ Settings::Settings()
     ssdtype =0;
     remoteTrid = nullptr;
     remoteNsid = 0;
-    remoteWorkerCount = 0;
+    remoteWorkerCount = 4;
+    remoteQueueDepth = 256;
+    remoteQueueRequests = 512;
     spdkShmId = -1;
     spdkMemSizeMb = 0;
     spdkHugepageSingleSegments = false;

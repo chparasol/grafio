@@ -73,7 +73,8 @@ typedef struct BridgeDirectOps {
 
 typedef struct BridgeQueuePairOpts {
     uint32_t worker_id;
-    uint32_t queue_depth;
+    uint32_t remote_queue_depth;
+    uint32_t remote_queue_requests;
     uint32_t max_outstanding;
     uint32_t submit_batch;
     uint32_t completion_batch;

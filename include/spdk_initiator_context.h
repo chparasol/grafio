@@ -44,6 +44,8 @@ int spdk_initiator_context_validate_range(const struct spdk_initiator_context *c
 					      uint64_t lba,
 					      uint32_t lba_count);
 int spdk_initiator_context_alloc_io_qpair(struct spdk_initiator_context *ctx,
+					      uint32_t queue_depth,
+					      uint32_t queue_requests,
 					      struct spdk_nvme_qpair **qpair);
 void spdk_initiator_context_free_io_qpair(struct spdk_nvme_qpair **qpair);
 int spdk_initiator_context_process_admin(struct spdk_initiator_context *ctx);

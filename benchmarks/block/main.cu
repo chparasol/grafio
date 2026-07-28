@@ -96,11 +96,11 @@ make_remote_service_opts(const Settings& settings,
                          const uint32_t page_size)
 {
     PageCacheRemoteServiceOpts opts = {};
-    const uint32_t queue_depth = static_cast<uint32_t>(settings.queueDepth);
-    const uint32_t scaled_ring_depth = std::max<uint32_t>(queue_depth * 16, 1024);
-    const uint32_t scaled_completion_batch = std::max<uint32_t>(queue_depth * 4, 256);
-    const uint32_t scaled_bounce_buffer_count = std::max<uint32_t>(queue_depth * 2, 128);
-    const uint32_t scaled_outstanding = std::max<uint32_t>(queue_depth * 2, 128);
+    constexpr uint32_t default_max_outstanding = 32;
+    constexpr uint32_t default_ring_depth = 1024;
+    constexpr uint32_t default_submit_batch = 32;
+    constexpr uint32_t default_completion_batch = 32;
+    constexpr uint32_t default_bounce_buffer_count = 128;
 
     opts.name = "nvm_block_bench_remote";
     opts.trid = settings.remoteTrid;
@@ -110,12 +110,18 @@ make_remote_service_opts(const Settings& settings,
     opts.mem_size_mb = static_cast<int>(settings.spdkMemSizeMb);
     opts.hugepage_single_segments = settings.spdkHugepageSingleSegments;
     opts.worker_count = remote_worker_count;
-    opts.bridge_queue_depth = queue_depth;
-    opts.max_outstanding = env_u32_or("BAM_REMOTE_MAX_OUTSTANDING", scaled_outstanding);
-    opts.ring_depth = env_u32_or("BAM_REMOTE_RING_DEPTH", scaled_ring_depth);
-    opts.submit_batch = env_u32_or("BAM_REMOTE_SUBMIT_BATCH", queue_depth);
-    opts.completion_batch = env_u32_or("BAM_REMOTE_COMPLETION_BATCH", scaled_completion_batch);
-    opts.bounce_buffer_count = env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", scaled_bounce_buffer_count);
+    opts.remote_queue_depth = settings.remoteQueueDepth;
+    opts.remote_queue_requests = settings.remoteQueueRequests;
+    opts.max_outstanding =
+        env_u32_or("BAM_REMOTE_MAX_OUTSTANDING", default_max_outstanding);
+    opts.ring_depth =
+        env_u32_or("BAM_REMOTE_RING_DEPTH", default_ring_depth);
+    opts.submit_batch =
+        env_u32_or("BAM_REMOTE_SUBMIT_BATCH", default_submit_batch);
+    opts.completion_batch =
+        env_u32_or("BAM_REMOTE_COMPLETION_BATCH", default_completion_batch);
+    opts.bounce_buffer_count =
+        env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", default_bounce_buffer_count);
     opts.bounce_copy_timeout_ms = env_u32_or("BAM_REMOTE_BOUNCE_COPY_TIMEOUT_MS", 30000);
     opts.page_size = page_size;
     opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
@@ -183,10 +189,10 @@ __device__ void read_data(page_cache_t* pc, QueuePair* qp, const uint64_t starti
  * and preserves occupancy instead of letting ptxas ignore the constraint.
  */
 __global__ __launch_bounds__(64,16)
-void sequential_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t req_size,
-                              uint64_t active_threads, uint64_t target_ops,
-                              unsigned long long* req_count, uint32_t num_ctrls,
-                              uint32_t access_type, uint8_t* access_type_assignment) {
+void sequential_local_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t req_size,
+                                    uint64_t active_threads, uint64_t target_ops,
+                                    unsigned long long* req_count, uint32_t num_ctrls,
+                                    uint32_t access_type, uint8_t* access_type_assignment) {
     //printf("in threads\n");
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t laneid = lane_id();
@@ -241,11 +247,11 @@ void sequential_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t r
 }
 
 __global__ //__launch_bounds__(64,32)
-void random_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t req_size,
-                          uint64_t active_threads, uint64_t target_ops,
-                          unsigned long long* req_count, uint32_t num_ctrls,
-                          uint64_t* assignment, uint32_t access_type,
-                          uint8_t* access_type_assignment) {
+void random_local_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t req_size,
+                                uint64_t active_threads, uint64_t target_ops,
+                                unsigned long long* req_count, uint32_t num_ctrls,
+                                uint64_t* assignment, uint32_t access_type,
+                                uint8_t* access_type_assignment) {
     //printf("in threads\n");
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t laneid = lane_id();
@@ -300,6 +306,98 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc, uint32_t req_s
 
 }
 
+__forceinline__
+__device__
+void submit_remote_block_access(page_cache_d_t* pc,
+                                const uint64_t starting_lba,
+                                const uint64_t n_blocks,
+                                const unsigned long long pc_entry,
+                                const uint8_t access_type,
+                                const uint8_t assigned_access_type) {
+    uint8_t opcode;
+
+    if (access_type == MIXED) {
+        opcode = assigned_access_type == NVM_IO_WRITE ?
+            BAM_NVMF_OP_WRITE :
+            BAM_NVMF_OP_READ;
+    } else {
+        opcode = access_type == WRITE ? BAM_NVMF_OP_WRITE : BAM_NVMF_OP_READ;
+    }
+
+    submit_page_remote_sync(pc,
+                            0,
+                            opcode,
+                            starting_lba,
+                            n_blocks,
+                            pc_entry);
+}
+
+__global__ __launch_bounds__(64,16)
+void sequential_remote_access_kernel(page_cache_d_t* pc,
+                                     uint32_t req_size,
+                                     uint64_t active_threads,
+                                     uint64_t target_ops,
+                                     unsigned long long* req_count,
+                                     uint32_t access_type,
+                                     uint8_t* access_type_assignment) {
+    uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (tid >= active_threads) {
+        return;
+    }
+
+    const uint32_t sector_size = pc->remote_sector_size;
+    const uint64_t n_blocks = req_size / sector_size;
+    for (uint64_t request_id = tid;
+         request_id < target_ops;
+         request_id += active_threads) {
+        const uint64_t starting_lba =
+            (request_id * static_cast<uint64_t>(req_size)) / sector_size;
+        const uint8_t assigned_access_type =
+            access_type == MIXED ? access_type_assignment[request_id] : access_type;
+        submit_remote_block_access(pc,
+                                   starting_lba,
+                                   n_blocks,
+                                   tid,
+                                   access_type,
+                                   assigned_access_type);
+        atomicAdd(req_count, 1ULL);
+    }
+}
+
+__global__ __launch_bounds__(64,16)
+void random_remote_access_kernel(page_cache_d_t* pc,
+                                 uint32_t req_size,
+                                 uint64_t active_threads,
+                                 uint64_t target_ops,
+                                 unsigned long long* req_count,
+                                 const uint64_t* assignment,
+                                 uint32_t access_type,
+                                 uint8_t* access_type_assignment) {
+    uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (tid >= active_threads) {
+        return;
+    }
+
+    const uint32_t sector_size = pc->remote_sector_size;
+    const uint64_t n_blocks = req_size / sector_size;
+    for (uint64_t request_id = tid;
+         request_id < target_ops;
+         request_id += active_threads) {
+        const uint64_t starting_lba =
+            (assignment[request_id] * static_cast<uint64_t>(req_size)) / sector_size;
+        const uint8_t assigned_access_type =
+            access_type == MIXED ? access_type_assignment[request_id] : access_type;
+        submit_remote_block_access(pc,
+                                   starting_lba,
+                                   n_blocks,
+                                   tid,
+                                   access_type,
+                                   assigned_access_type);
+        atomicAdd(req_count, 1ULL);
+    }
+}
 
 int main(int argc, char** argv) {
 
@@ -354,12 +452,24 @@ int main(int argc, char** argv) {
         
         cuda_err_chk(cudaSetDevice(settings.cudaDevice));
         const bool remote_debug_verbose = env_flag_enabled("BAM_REMOTE_DEBUG_VERBOSE");
-        std::vector<Controller*> ctrls(settings.n_ctrls);
-        uint32_t remote_worker_count = settings.remoteWorkerCount != 0 ?
-            settings.remoteWorkerCount :
-            static_cast<uint32_t>(settings.numQueues);
-        for (size_t i = 0 ; i < settings.n_ctrls; i++)
-            ctrls[i] = new Controller(settings.ssdtype == 0 ? sam_ctrls_paths[i] : intel_ctrls_paths[i], settings.nvmNamespace, settings.cudaDevice, settings.queueDepth, settings.numQueues);
+        std::vector<Controller*> ctrls;
+        std::unique_ptr<page_cache_t> h_pc;
+        const uint32_t remote_worker_count = settings.remoteWorkerCount;
+        if (settings.remoteTrid != nullptr && remote_worker_count == 0) {
+            throw error("remote_workers must be non-zero");
+        }
+
+#ifdef BAM_ENABLE_NVMF_REMOTE
+        std::unique_ptr<PageCacheRemoteService> remote_service;
+        std::vector<uint64_t> worker_submitted_before;
+        std::vector<uint64_t> worker_completed_before;
+        std::vector<uint64_t> worker_submitted_after;
+        std::vector<uint64_t> worker_completed_after;
+        PageCacheRemoteDebugCounters remote_debug_before = {};
+        PageCacheRemoteDebugCounters remote_debug_after = {};
+        PageCacheRemoteBridgeDebugCounters bridge_debug_before = {};
+        PageCacheRemoteBridgeDebugCounters bridge_debug_after = {};
+#endif
 
         //auto dma = createDma(ctrl.ctrl, NVM_PAGE_ALIGN(64*1024*10, 1UL << 16), settings.cudaDevice, settings.adapter, settings.segmentId);
 
@@ -378,7 +488,7 @@ int main(int argc, char** argv) {
         */
         uint64_t b_size = settings.blkSize;//64;
         uint64_t g_size = (settings.numThreads + b_size - 1)/b_size;//80*16;
-        uint64_t n_threads = b_size * g_size;
+        uint64_t active_threads = settings.numThreads;
 
 
         uint64_t page_size = settings.pageSize;
@@ -405,32 +515,11 @@ int main(int argc, char** argv) {
         uint64_t total_cache_size = (page_size * n_pages);
         //uint64_t n_pages = total_cache_size/page_size;
         //
-        if (n_pages < n_threads) {
+        if (n_pages < active_threads) {
             std::cerr << "Please provide enough pages. Number of pages must be greater than or equal to the number of threads!\n";
             exit(1);
         }
 
-
-        page_cache_t h_pc(page_size,
-                          n_pages,
-                          settings.cudaDevice,
-                          ctrls[0][0],
-                          (uint64_t) 64,
-                          ctrls,
-                          remote_worker_count);
-        std::cout << "finished creating cache\n";
-
-#ifdef BAM_ENABLE_NVMF_REMOTE
-        std::unique_ptr<PageCacheRemoteService> remote_service;
-        std::vector<uint64_t> worker_submitted_before;
-        std::vector<uint64_t> worker_completed_before;
-        std::vector<uint64_t> worker_submitted_after;
-        std::vector<uint64_t> worker_completed_after;
-        PageCacheRemoteDebugCounters remote_debug_before = {};
-        PageCacheRemoteDebugCounters remote_debug_after = {};
-        PageCacheRemoteBridgeDebugCounters bridge_debug_before = {};
-        PageCacheRemoteBridgeDebugCounters bridge_debug_after = {};
-#endif
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (settings.remoteTrid != nullptr) {
@@ -439,32 +528,96 @@ int main(int argc, char** argv) {
 
             remote_service.reset(new PageCacheRemoteService());
             remote_service->initialize(remote_opts);
-            remote_service->attach_page_cache(&h_pc);
+            const auto& ns_info = remote_service->namespace_info();
+            if (ns_info.num_sectors >
+                std::numeric_limits<uint64_t>::max() / ns_info.sector_size) {
+                throw error("remote namespace byte capacity overflows uint64_t");
+            }
+            const uint64_t namespace_bytes =
+                ns_info.num_sectors * static_cast<uint64_t>(ns_info.sector_size);
+            if (settings.random) {
+                if (settings.datasetPages >
+                    std::numeric_limits<uint64_t>::max() / page_size) {
+                    throw error("dataset_bytes overflows uint64_t");
+                }
+                const uint64_t dataset_bytes =
+                    settings.datasetPages * page_size;
+                if (dataset_bytes > namespace_bytes) {
+                    throw error(
+                        "random dataset_bytes (" +
+                        std::to_string(dataset_bytes) +
+                        ") exceeds remote namespace_bytes (" +
+                        std::to_string(namespace_bytes) + ")");
+                }
+            } else if (settings.totalBytes > namespace_bytes) {
+                throw error(
+                    "sequential total_bytes (" +
+                    std::to_string(settings.totalBytes) +
+                    ") exceeds remote namespace_bytes (" +
+                    std::to_string(namespace_bytes) + ")");
+            }
+            RemotePageCacheConfig remote_cache_config = {
+                ns_info.sector_size,
+                remote_opts.worker_count,
+                remote_opts.max_outstanding
+            };
+            h_pc.reset(new page_cache_t(page_size,
+                                        n_pages,
+                                        settings.cudaDevice,
+                                        (uint64_t)64,
+                                        remote_cache_config));
+            remote_service->attach_page_cache(h_pc.get());
             remote_service->start();
 
-            const auto& ns_info = remote_service->namespace_info();
+            const bool gpu_direct_enabled = remote_service->gpu_direct_enabled();
             std::cout << "remote block backend enabled"
-                      << " mode=" << (remote_service->gpu_direct_enabled() ? "gpu_direct" : "bounce")
+                      << " mode=" << (gpu_direct_enabled ? "gpu_direct" : "bounce")
+                      << " local_controllers=0"
                       << " workers=" << remote_opts.worker_count
+                      << " remote_queue_depth=" << remote_opts.remote_queue_depth
+                      << " remote_queue_requests=" << remote_opts.remote_queue_requests
                       << " ring_depth=" << remote_opts.ring_depth
                       << " max_outstanding=" << remote_opts.max_outstanding
                       << " submit_batch=" << remote_opts.submit_batch
-                      << " completion_batch=" << remote_opts.completion_batch
-                      << " bounce_buffers=" << remote_opts.bounce_buffer_count
-                      << " bounce_copy_timeout_ms=" << remote_opts.bounce_copy_timeout_ms
+                      << " completion_batch=" << remote_opts.completion_batch;
+            if (!gpu_direct_enabled) {
+                std::cout << " bounce_buffers=" << remote_opts.bounce_buffer_count
+                          << " bounce_copy_timeout_ms=" << remote_opts.bounce_copy_timeout_ms;
+            }
+            std::cout
                       << " nsid=" << ns_info.nsid
                       << " sector_size=" << ns_info.sector_size
                       << " num_sectors=" << ns_info.num_sectors
+                      << " namespace_bytes=" << namespace_bytes
                       << std::endl;
-        }
+        } else
 #else
         if (settings.remoteTrid != nullptr) {
             throw error("This benchmark binary was built without BAM_ENABLE_NVMF_REMOTE");
         }
 #endif
+        {
+            ctrls.resize(settings.n_ctrls);
+            for (size_t i = 0; i < settings.n_ctrls; i++) {
+                ctrls[i] = new Controller(
+                    settings.ssdtype == 0 ? sam_ctrls_paths[i] : intel_ctrls_paths[i],
+                    settings.nvmNamespace,
+                    settings.cudaDevice,
+                    settings.queueDepth,
+                    settings.numQueues);
+            }
+            h_pc.reset(new page_cache_t(page_size,
+                                        n_pages,
+                                        settings.cudaDevice,
+                                        ctrls[0][0],
+                                        (uint64_t)64,
+                                        ctrls,
+                                        remote_worker_count));
+        }
+        std::cout << "finished creating cache\n";
 
         //QueuePair* d_qp;
-        page_cache_d_t* d_pc = (page_cache_d_t*) (h_pc.d_pc_ptr);
+        page_cache_d_t* d_pc = (page_cache_d_t*) (h_pc->d_pc_ptr);
         #define TYPE uint64_t
         uint64_t dataset_pages = settings.datasetPages;
         //uint64_t t_size = dataset_pages * sizeof(TYPE);
@@ -507,7 +660,7 @@ int main(int argc, char** argv) {
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
             remote_service->snapshot_counts(&worker_submitted_before, &worker_completed_before);
-            remote_debug_before = h_pc.snapshot_remote_debug_counters();
+            remote_debug_before = h_pc->snapshot_remote_debug_counters();
             bridge_debug_before = remote_service->snapshot_bridge_debug_counters();
         }
 #endif
@@ -526,15 +679,61 @@ int main(int argc, char** argv) {
             cuda_err_chk(cudaMalloc(&d_access_assignment, target_ops*sizeof(uint8_t)));
             cuda_err_chk(cudaMemcpy(d_access_assignment, access_assignment, target_ops*sizeof(uint8_t), cudaMemcpyHostToDevice));
         }
-        std::cout << "workload active_threads=" << n_threads
+        std::cout << "workload active_threads=" << active_threads
                   << " target_ops=" << target_ops
                   << " target_bytes=" << (target_ops * page_size)
                   << " page_size=" << page_size << std::endl;
         std::cout << "atlaunch kernel\n";
-        if (settings.random)
-            random_access_kernel<<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, page_size, n_threads, target_ops, d_req_count, settings.n_ctrls, d_assignment, settings.accessType, d_access_assignment);
-        else
-            sequential_access_kernel<<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, page_size, n_threads, target_ops, d_req_count, settings.n_ctrls, settings.accessType, d_access_assignment);
+#ifdef BAM_ENABLE_NVMF_REMOTE
+        if (remote_service) {
+            if (settings.random) {
+                random_remote_access_kernel<<<g_size, b_size>>>(
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    target_ops,
+                    d_req_count,
+                    d_assignment,
+                    settings.accessType,
+                    d_access_assignment);
+            } else {
+                sequential_remote_access_kernel<<<g_size, b_size>>>(
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    target_ops,
+                    d_req_count,
+                    settings.accessType,
+                    d_access_assignment);
+            }
+        } else
+#endif
+        {
+            if (settings.random) {
+                random_local_access_kernel<<<g_size, b_size>>>(
+                    h_pc->pdt.d_ctrls,
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    target_ops,
+                    d_req_count,
+                    settings.n_ctrls,
+                    d_assignment,
+                    settings.accessType,
+                    d_access_assignment);
+            } else {
+                sequential_local_access_kernel<<<g_size, b_size>>>(
+                    h_pc->pdt.d_ctrls,
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    target_ops,
+                    d_req_count,
+                    settings.n_ctrls,
+                    settings.accessType,
+                    d_access_assignment);
+            }
+        }
         Event after;
 
         //print_cache_kernel<<<1,1>>>(d_pc);
@@ -589,7 +788,7 @@ int main(int argc, char** argv) {
                         cudaGetErrorString(kernel_status));
         }
         if (input_f != nullptr) {
-            cuda_err_chk(cudaMemcpy(map_in, h_pc.pdt.base_addr,  std::min((uint64_t)sb_in.st_size, total_cache_size), cudaMemcpyDeviceToHost));
+            cuda_err_chk(cudaMemcpy(map_in, h_pc->pdt.base_addr,  std::min((uint64_t)sb_in.st_size, total_cache_size), cudaMemcpyDeviceToHost));
             munmap(map_in, sb_in.st_size);
         }
 
@@ -612,7 +811,7 @@ int main(int argc, char** argv) {
                   << "\tCompleted Ops: " << ios
                   << "\tData Size (bytes): " << data << std::endl;
         std::cout << std::dec << "Ops/sec: " << iops << "\tEffective Bandwidth(GiB/s): " << bandwidth << std::endl;
-        h_pc.print_reset_stats();
+        h_pc->print_reset_stats();
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
             uint32_t active_workers = 0;
@@ -622,7 +821,7 @@ int main(int argc, char** argv) {
             uint64_t completion_ring_full_delta;
 
             remote_service->snapshot_counts(&worker_submitted_after, &worker_completed_after);
-            remote_debug_after = h_pc.snapshot_remote_debug_counters();
+            remote_debug_after = h_pc->snapshot_remote_debug_counters();
             bridge_debug_after = remote_service->snapshot_bridge_debug_counters();
 
             for (size_t worker = 0; worker < worker_submitted_after.size(); ++worker) {
@@ -701,7 +900,7 @@ int main(int argc, char** argv) {
         //ofile.write((char*)ret_array, data);
         //ofile.close();
 
-        for (size_t i = 0 ; i < settings.n_ctrls; i++)
+        for (size_t i = 0; i < ctrls.size(); i++)
             delete ctrls[i];
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
