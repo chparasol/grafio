@@ -13,11 +13,16 @@ gpu_ring_init(GpuRingView *ring, void *descs, GpuRingState *state, uint32_t dept
     ring->state = state;
     ring->depth = depth;
     ring->desc_size = desc_size;
+    ring->slot_sequences = NULL;
+    ring->mpsc_producer_pos = NULL;
+    ring->flags = BAM_GPU_RING_F_NONE;
+    ring->reserved0 = 0;
 
     state->producer_index = 0;
     state->consumer_index = 0;
     state->depth = depth;
     state->reserved0 = 0;
+    state->mpsc_consumer_pos = 0;
     return 0;
 }
 
@@ -75,6 +80,38 @@ gpu_ring_pop(const GpuRingView *ring, void *desc)
     return 0;
 }
 
+static int
+gpu_ring_pop_mpsc(const GpuRingView *ring, void *desc)
+{
+    uint64_t consumer_pos;
+    uint64_t sequence;
+    uint32_t slot;
+    uint8_t *base;
+
+    if (ring == NULL || ring->state == NULL || ring->descs == NULL ||
+        ring->slot_sequences == NULL || desc == NULL || ring->depth < 2) {
+        return -EINVAL;
+    }
+
+    consumer_pos = ring->state->mpsc_consumer_pos;
+    slot = (uint32_t)(consumer_pos % ring->depth);
+    sequence = __atomic_load_n(&ring->slot_sequences[slot], __ATOMIC_ACQUIRE);
+    if ((int64_t)(sequence - (consumer_pos + 1)) != 0) {
+        return -EAGAIN;
+    }
+
+    base = (uint8_t *)ring->descs;
+    memcpy(desc, base + ((size_t)slot * ring->desc_size), ring->desc_size);
+
+    /* The descriptor has been copied into CPU-local storage.  Release the
+     * slot for producer position consumer_pos + depth. */
+    __atomic_store_n(&ring->slot_sequences[slot],
+                     consumer_pos + ring->depth,
+                     __ATOMIC_RELEASE);
+    ring->state->mpsc_consumer_pos = consumer_pos + 1;
+    return 0;
+}
+
 uint32_t
 gpu_ring_count(const GpuRingView *ring)
 {
@@ -83,6 +120,27 @@ gpu_ring_count(const GpuRingView *ring)
 
     if (ring == NULL || ring->state == NULL) {
         return 0;
+    }
+
+    if ((ring->flags & BAM_GPU_RING_F_MPSC_SEQUENCE) != 0) {
+        uint64_t consumer_pos;
+        uint32_t count = 0;
+
+        if (ring->slot_sequences == NULL) {
+            return 0;
+        }
+        consumer_pos = ring->state->mpsc_consumer_pos;
+        while (count < ring->depth) {
+            uint64_t pos = consumer_pos + count;
+            uint32_t slot = (uint32_t)(pos % ring->depth);
+            uint64_t sequence = __atomic_load_n(&ring->slot_sequences[slot],
+                                                __ATOMIC_ACQUIRE);
+            if ((int64_t)(sequence - (pos + 1)) != 0) {
+                break;
+            }
+            count++;
+        }
+        return count;
     }
 
     producer_index = ring->state->producer_index;
@@ -101,6 +159,9 @@ gpu_ring_space(const GpuRingView *ring)
         return 0;
     }
 
+    if ((ring->flags & BAM_GPU_RING_F_MPSC_SEQUENCE) != 0) {
+        return ring->depth - gpu_ring_count(ring);
+    }
     return ring->depth - 1 - gpu_ring_count(ring);
 }
 
@@ -108,6 +169,33 @@ int
 gpu_request_ring_init(GpuRingView *ring, GpuIoDesc *descs, GpuRingState *state, uint32_t depth)
 {
     return gpu_ring_init(ring, descs, state, depth, sizeof(GpuIoDesc));
+}
+
+int
+gpu_request_ring_init_mpsc(GpuRingView *ring,
+                           GpuIoDesc *descs,
+                           GpuRingState *state,
+                           uint64_t *slot_sequences,
+                           uint32_t depth)
+{
+    uint32_t slot;
+    int rc;
+
+    if (slot_sequences == NULL) {
+        return -EINVAL;
+    }
+
+    rc = gpu_ring_init(ring, descs, state, depth, sizeof(GpuIoDesc));
+    if (rc != 0) {
+        return rc;
+    }
+
+    for (slot = 0; slot < depth; ++slot) {
+        slot_sequences[slot] = slot;
+    }
+    ring->slot_sequences = slot_sequences;
+    ring->flags = BAM_GPU_RING_F_MPSC_SEQUENCE;
+    return 0;
 }
 
 int
@@ -119,12 +207,21 @@ gpu_completion_ring_init(GpuRingView *ring, GpuCompletionDesc *descs, GpuRingSta
 int
 gpu_request_ring_push(const GpuRingView *ring, const GpuIoDesc *desc)
 {
+    if (ring != NULL &&
+        (ring->flags & BAM_GPU_RING_F_MPSC_SEQUENCE) != 0) {
+        /* The MPSC producer position is intentionally device-resident. */
+        return -ENOTSUP;
+    }
     return gpu_ring_push(ring, desc);
 }
 
 int
 gpu_request_ring_pop(const GpuRingView *ring, GpuIoDesc *desc)
 {
+    if (ring != NULL &&
+        (ring->flags & BAM_GPU_RING_F_MPSC_SEQUENCE) != 0) {
+        return gpu_ring_pop_mpsc(ring, desc);
+    }
     return gpu_ring_pop(ring, desc);
 }
 

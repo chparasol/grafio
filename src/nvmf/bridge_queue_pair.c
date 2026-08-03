@@ -26,6 +26,7 @@ struct bridge_request_slot {
     uint64_t user_tag;
     uint64_t bounce_copy_started_ticks;
     uint64_t bounce_token;
+    uint64_t direct_completion_context;
     uint32_t generation;
     bool in_use;
     bool submitted_to_qpair;
@@ -37,6 +38,7 @@ struct bridge_request_slot {
     bool cooperative_gpu_copy;
     bool cooperative_waiting_gpu;
     bool cooperative_phase_ready;
+    bool direct_completion;
 };
 
 struct BridgeQueuePair {
@@ -214,10 +216,12 @@ bridge_queue_pair_fill_completion(struct bridge_request_slot *slot, int status_c
     slot->completion_value.user_tag = slot->user_tag;
     slot->completion_value.status_code = status_code;
     slot->completion_value.nvme_status = nvme_status;
-    slot->completion_value.flags = flags;
+    slot->completion_value.flags = flags |
+        (slot->direct_completion ? BAM_NVMF_CPL_F_DIRECT_COMPLETION : 0);
     slot->completion_value.bytes_done = status_code == 0 ? slot->bytes_requested : 0;
     slot->completion_value.result_dw0 = slot->completion.done ? slot->completion.cpl.cdw0 : 0;
-    slot->completion_value.reserved0 = 0;
+    slot->completion_value.reserved0 = slot->direct_completion ?
+        slot->direct_completion_context : 0;
     slot->completion_value.bounce_device_addr = 0;
     slot->completion_value.bounce_token = 0;
 }
@@ -234,6 +238,18 @@ bridge_queue_pair_fill_bounce_ready(struct bridge_request_slot *slot, uint16_t r
     slot->completion_value.bounce_token = slot->bounce_token;
     slot->cooperative_phase_ready = true;
     slot->bounce_copy_started_ticks = spdk_get_ticks();
+}
+
+static void
+bridge_queue_pair_set_immediate_completion_route(const struct bridge_request_slot *slot,
+                                                 GpuCompletionDesc *completion)
+{
+    if (slot->direct_completion) {
+        completion->flags |= BAM_NVMF_CPL_F_DIRECT_COMPLETION;
+        completion->reserved0 = slot->direct_completion_context;
+    } else {
+        completion->reserved0 = 0;
+    }
 }
 
 static void
@@ -284,6 +300,11 @@ bridge_queue_pair_validate_request(BridgeQueuePair *bridge,
     rc = buffer_registry_lookup(bridge->buffers, request->buffer_id, &region);
     if (rc != 0) {
         return rc;
+    }
+
+    if ((request->flags & BAM_NVMF_DESC_F_DIRECT_COMPLETION) != 0 &&
+        (!use_gpu_buffer || region.kind != BAM_NVMF_BUFFER_GPU_DIRECT)) {
+        return -ENOTSUP;
     }
 
     if (request->byte_size > UINT32_MAX) {
@@ -439,6 +460,9 @@ bridge_queue_pair_start_request(BridgeQueuePair *bridge,
     slot->completion_out = completion_target;
     slot->bytes_requested = (uint32_t)request->byte_size;
     slot->user_tag = request->user_tag;
+    slot->direct_completion =
+        (request->flags & BAM_NVMF_DESC_F_DIRECT_COMPLETION) != 0;
+    slot->direct_completion_context = slot->direct_completion ? request->metadata0 : 0;
 
     rc = bridge_queue_pair_validate_request(bridge, request, &binding);
     if (rc != 0) {
@@ -452,7 +476,7 @@ bridge_queue_pair_start_request(BridgeQueuePair *bridge,
             completion_target->flags = BAM_NVMF_CPL_F_DONE | BAM_NVMF_CPL_F_BUFFER_ERROR;
             completion_target->bytes_done = 0;
             completion_target->result_dw0 = 0;
-            completion_target->reserved0 = 0;
+            bridge_queue_pair_set_immediate_completion_route(slot, completion_target);
             bridge_queue_pair_release_slot(bridge, slot);
             return rc;
         }
@@ -497,7 +521,7 @@ bridge_queue_pair_start_request(BridgeQueuePair *bridge,
                 completion_target->flags = BAM_NVMF_CPL_F_DONE | BAM_NVMF_CPL_F_TRANSPORT_ERROR;
                 completion_target->bytes_done = 0;
                 completion_target->result_dw0 = 0;
-                completion_target->reserved0 = 0;
+                bridge_queue_pair_set_immediate_completion_route(slot, completion_target);
                 bridge_queue_pair_release_slot(bridge, slot);
                 return rc;
             }
@@ -525,7 +549,7 @@ bridge_queue_pair_start_request(BridgeQueuePair *bridge,
             completion_target->flags = BAM_NVMF_CPL_F_DONE | BAM_NVMF_CPL_F_TRANSPORT_ERROR;
             completion_target->bytes_done = 0;
             completion_target->result_dw0 = 0;
-            completion_target->reserved0 = 0;
+            bridge_queue_pair_set_immediate_completion_route(slot, completion_target);
             bridge_queue_pair_release_slot(bridge, slot);
             return rc;
         }
@@ -838,6 +862,10 @@ bridge_queue_pair_attach_rings(BridgeQueuePair *bridge,
 
     if (request_ring->desc_size != sizeof(GpuIoDesc) ||
         completion_ring->desc_size != sizeof(GpuCompletionDesc)) {
+        return -EINVAL;
+    }
+    if ((request_ring->flags & BAM_GPU_RING_F_MPSC_SEQUENCE) != 0 &&
+        request_ring->slot_sequences == NULL) {
         return -EINVAL;
     }
 

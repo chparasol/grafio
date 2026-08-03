@@ -573,12 +573,17 @@ struct page_cache_d_t {
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_completion_locks;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_completion_slot_tags;
     GpuCompletionDesc* remote_completion_slots;
+    simt::atomic<uint64_t, simt::thread_scope_device>* remote_direct_completion_generations;
+    GpuCompletionDesc* remote_direct_completion_slots;
+    uint64_t remote_direct_completion_slot_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_issue_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_issue_count_per_queue;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_try_finish_pending_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_retry_eagain_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_submit_lock_eagain_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_submit_lock_eagain_count_per_queue;
+    simt::atomic<uint64_t, simt::thread_scope_device>* remote_submit_batch_count;
+    simt::atomic<uint64_t, simt::thread_scope_device>* remote_submit_batch_request_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_request_ring_full_eagain_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_completion_status_eagain_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_mailbox_hit_count;
@@ -610,10 +615,13 @@ struct page_cache_d_t {
 struct PageCacheRemoteRequest {
     uint32_t remote_queue;
     uint8_t opcode;
+    bool direct_completion;
     uint64_t starting_lba;
     uint64_t n_blocks;
     unsigned long long pc_entry;
     uint64_t user_tag;
+    uint64_t completion_context;
+    uint64_t completion_generation;
 };
 
 struct PageCacheRemoteDebugCounters {
@@ -621,6 +629,8 @@ struct PageCacheRemoteDebugCounters {
     uint64_t try_finish_pending_count;
     uint64_t retry_eagain_count;
     uint64_t submit_lock_eagain_count;
+    uint64_t submit_batch_count;
+    uint64_t submit_batch_request_count;
     uint64_t request_ring_full_eagain_count;
     uint64_t completion_status_eagain_count;
     uint64_t mailbox_hit_count;
@@ -670,6 +680,16 @@ __device__
 void page_cache_remote_debug_inc(simt::atomic<uint64_t, simt::thread_scope_device>* counter) {
     if (counter != nullptr) {
         counter->fetch_add(1, simt::memory_order_relaxed);
+    }
+}
+
+__forceinline__
+__device__
+void page_cache_remote_debug_add(
+    simt::atomic<uint64_t, simt::thread_scope_device>* counter,
+    const uint64_t value) {
+    if (counter != nullptr) {
+        counter->fetch_add(value, simt::memory_order_relaxed);
     }
 }
 
@@ -1032,6 +1052,71 @@ bool page_cache_remote_try_read_completion_slot(const page_cache_d_t* pc,
 
 __forceinline__
 __device__
+bool page_cache_remote_try_read_direct_completion(const page_cache_d_t* pc,
+                                                  const uint64_t completion_context,
+                                                  const uint64_t completion_generation,
+                                                  GpuCompletionDesc* completion) {
+    if (pc == nullptr || completion == nullptr || completion_generation == 0 ||
+        pc->remote_direct_completion_generations == nullptr ||
+        pc->remote_direct_completion_slots == nullptr ||
+        completion_context >= pc->remote_direct_completion_slot_count) {
+        return false;
+    }
+
+    uint64_t published_generation =
+        pc->remote_direct_completion_generations[completion_context].load(
+            simt::memory_order_acquire);
+    if (published_generation != completion_generation) {
+        return false;
+    }
+
+    __threadfence_system();
+    *completion = pc->remote_direct_completion_slots[completion_context];
+    pc->remote_direct_completion_generations[completion_context].store(
+        0, simt::memory_order_release);
+    return true;
+}
+
+__forceinline__
+__device__
+int page_cache_remote_store_direct_completion(const page_cache_d_t* pc,
+                                              const GpuCompletionDesc* completion) {
+    constexpr uint64_t kDirectCompletionReserved = ~0ULL;
+
+    if (pc == nullptr || completion == nullptr ||
+        pc->remote_direct_completion_generations == nullptr ||
+        pc->remote_direct_completion_slots == nullptr ||
+        (completion->flags & BAM_NVMF_CPL_F_DIRECT_COMPLETION) == 0 ||
+        completion->user_tag == 0 ||
+        completion->reserved0 >= pc->remote_direct_completion_slot_count) {
+        return -EINVAL;
+    }
+
+    const uint64_t completion_context = completion->reserved0;
+    uint64_t expected = 0;
+    for (;;) {
+        if (pc->remote_direct_completion_generations[completion_context]
+                .compare_exchange_weak(expected,
+                                       kDirectCompletionReserved,
+                                       simt::memory_order_acquire,
+                                       simt::memory_order_relaxed)) {
+            break;
+        }
+        if (expected != 0) {
+            return -EBUSY;
+        }
+        expected = 0;
+    }
+
+    pc->remote_direct_completion_slots[completion_context] = *completion;
+    __threadfence_system();
+    pc->remote_direct_completion_generations[completion_context].store(
+        completion->user_tag, simt::memory_order_release);
+    return 0;
+}
+
+__forceinline__
+__device__
 int page_cache_remote_store_completion_slot_window(const page_cache_d_t* pc,
                                                    const uint32_t remote_queue,
                                                    const GpuCompletionDesc* completion,
@@ -1225,6 +1310,42 @@ void page_cache_remote_store_completion_slot_blocking(page_cache_d_t* pc,
 
 __forceinline__
 __device__
+void page_cache_remote_route_completion(page_cache_d_t* pc,
+                                        const uint32_t remote_queue,
+                                        const uint32_t queue_index,
+                                        const uint8_t opcode,
+                                        const uint64_t starting_lba,
+                                        const uint64_t n_blocks,
+                                        const unsigned long long pc_entry,
+                                        const GpuCompletionDesc* completion,
+                                        const uint64_t owner_tag) {
+    if ((completion->flags & BAM_NVMF_CPL_F_DIRECT_COMPLETION) != 0) {
+        int rc = page_cache_remote_store_direct_completion(pc, completion);
+        if (rc != 0) {
+            page_cache_remote_fail("direct completion publication failed",
+                                   queue_index,
+                                   opcode,
+                                   starting_lba,
+                                   n_blocks,
+                                   pc_entry,
+                                   rc);
+        }
+        return;
+    }
+
+    page_cache_remote_store_completion_slot_blocking(pc,
+                                                     remote_queue,
+                                                     queue_index,
+                                                     opcode,
+                                                     starting_lba,
+                                                     n_blocks,
+                                                     pc_entry,
+                                                     completion,
+                                                     owner_tag);
+}
+
+__forceinline__
+__device__
 bool page_cache_remote_progress_completion_queue(page_cache_d_t* pc,
                                                  const uint32_t remote_queue,
                                                  const uint32_t budget,
@@ -1292,15 +1413,15 @@ bool page_cache_remote_progress_completion_queue(page_cache_d_t* pc,
 
         page_cache_remote_debug_inc(pc->remote_progress_pop_count);
         popped_any = true;
-        page_cache_remote_store_completion_slot_blocking(pc,
-                                                         remote_queue,
-                                                         remote_queue,
-                                                         BAM_NVMF_OP_INVALID,
-                                                         0,
-                                                         0,
-                                                         0,
-                                                         &popped,
-                                                         owner_tag);
+        page_cache_remote_route_completion(pc,
+                                           remote_queue,
+                                           remote_queue,
+                                           BAM_NVMF_OP_INVALID,
+                                           0,
+                                           0,
+                                           0,
+                                           &popped,
+                                           owner_tag);
         page_cache_remote_release_lock(completion_lock);
 
         /* A full mailbox makes the store relinquish ownership. */
@@ -1396,15 +1517,15 @@ void page_cache_remote_wait_completion(page_cache_d_t* pc,
                 return;
             }
 
-            page_cache_remote_store_completion_slot_blocking(pc,
-                                                             remote_queue,
-                                                             queue_index,
-                                                             opcode,
-                                                             starting_lba,
-                                                             n_blocks,
-                                                             pc_entry,
-                                                             &popped,
-                                                             0);
+            page_cache_remote_route_completion(pc,
+                                               remote_queue,
+                                               queue_index,
+                                               opcode,
+                                               starting_lba,
+                                               n_blocks,
+                                               pc_entry,
+                                               &popped,
+                                               0);
             page_cache_remote_release_lock(completion_lock);
             if (page_cache_remote_try_read_completion_slot(pc, remote_queue, user_tag, completion)) {
                 return;
@@ -1450,13 +1571,15 @@ void page_cache_remote_fail(const char* reason,
 
 __forceinline__
 __device__
-int page_cache_remote_issue_request(page_cache_d_t* pc,
-                                    const uint32_t queue_index,
-                                    const uint8_t opcode,
-                                    const uint64_t starting_lba,
-                                    const uint64_t n_blocks,
-                                    const unsigned long long pc_entry,
-                                    PageCacheRemoteRequest* request_state) {
+int page_cache_remote_issue_request_impl(page_cache_d_t* pc,
+                                         const uint32_t queue_index,
+                                         const uint8_t opcode,
+                                         const uint64_t starting_lba,
+                                         const uint64_t n_blocks,
+                                         const unsigned long long pc_entry,
+                                         const bool direct_completion,
+                                         const uint64_t completion_context,
+                                         PageCacheRemoteRequest* request_state) {
     uint32_t retry_index = 0;
     uint32_t lock_retry_count = 0;
     int rc;
@@ -1471,6 +1594,20 @@ int page_cache_remote_issue_request(page_cache_d_t* pc,
         pc->remote_tag_counter == nullptr ||
         pc->remote_queue_pair_count == 0) {
         return -EINVAL;
+    }
+
+    if (direct_completion) {
+        if (pc->remote_direct_completion_generations == nullptr ||
+            pc->remote_direct_completion_slots == nullptr) {
+            return -EINVAL;
+        }
+        if (completion_context >= pc->remote_direct_completion_slot_count) {
+            return -ERANGE;
+        }
+        if (pc->remote_direct_completion_generations[completion_context].load(
+                simt::memory_order_acquire) != 0) {
+            return -EBUSY;
+        }
     }
 
     for (;;) {
@@ -1519,6 +1656,65 @@ int page_cache_remote_issue_request(page_cache_d_t* pc,
         request_ring = &pc->remote_request_rings[remote_queue];
         request_lock = &pc->remote_queue_locks[remote_queue];
 
+        if ((request_ring->flags & BAM_GPU_RING_F_MPSC_SEQUENCE) != 0) {
+            if (page_cache_remote_queue_state(pc, remote_queue) !=
+                BAM_NVMF_REMOTE_QUEUE_RUNNING) {
+                retry_index++;
+                continue;
+            }
+
+            request_state->remote_queue = remote_queue;
+            request_state->opcode = opcode;
+            request_state->starting_lba = starting_lba;
+            request_state->n_blocks = n_blocks;
+            request_state->pc_entry = pc_entry;
+            request_state->user_tag =
+                pc->remote_tag_counter->fetch_add(
+                    1, simt::memory_order_relaxed) + 1;
+            request_state->direct_completion = direct_completion;
+            request_state->completion_context =
+                direct_completion ? completion_context : 0;
+            request_state->completion_generation =
+                direct_completion ? request_state->user_tag : 0;
+
+            request.opcode = opcode;
+            request.flags = BAM_NVMF_DESC_F_USE_GPU_BUFFER |
+                (direct_completion ? BAM_NVMF_DESC_F_DIRECT_COMPLETION : 0);
+            request.nsid = 0;
+            request.slba = starting_lba;
+            request.nlb = (uint32_t)n_blocks;
+            request.buffer_id = pc->remote_buffer_id;
+            request.buffer_offset = ((uint64_t)pc_entry) * pc->page_size;
+            request.byte_size = page_cache_remote_byte_size(pc, n_blocks);
+            request.user_tag = request_state->user_tag;
+            request.queue_hint = remote_queue;
+            request.metadata0 = direct_completion ? completion_context : 0;
+
+            rc = gpu_request_ring_try_push_mpsc_device(request_ring, &request);
+            if (rc == -EAGAIN) {
+                page_cache_remote_debug_inc(pc->remote_retry_eagain_count);
+                page_cache_remote_debug_inc(
+                    pc->remote_request_ring_full_eagain_count);
+                retry_index++;
+#if defined(__CUDACC__)
+                page_cache_remote_progress_completion_queue_with_transient_owner(
+                    pc,
+                    remote_queue,
+                    2,
+                    page_cache_remote_progress_thread_tag());
+                __nanosleep(page_cache_remote_poll_sleep_cycles(pc, 64));
+#endif
+                continue;
+            }
+
+            if (rc == 0) {
+                page_cache_remote_debug_inc(pc->remote_issue_count);
+                page_cache_remote_debug_inc(
+                    &pc->remote_issue_count_per_queue[remote_queue]);
+            }
+            return rc;
+        }
+
         if (!page_cache_remote_take_lock(request_lock)) {
             page_cache_remote_debug_inc(pc->remote_retry_eagain_count);
             page_cache_remote_debug_inc(pc->remote_submit_lock_eagain_count);
@@ -1551,9 +1747,13 @@ int page_cache_remote_issue_request(page_cache_d_t* pc,
         request_state->n_blocks = n_blocks;
         request_state->pc_entry = pc_entry;
         request_state->user_tag = pc->remote_tag_counter->fetch_add(1, simt::memory_order_relaxed) + 1;
+        request_state->direct_completion = direct_completion;
+        request_state->completion_context = direct_completion ? completion_context : 0;
+        request_state->completion_generation = direct_completion ? request_state->user_tag : 0;
 
         request.opcode = opcode;
-        request.flags = BAM_NVMF_DESC_F_USE_GPU_BUFFER;
+        request.flags = BAM_NVMF_DESC_F_USE_GPU_BUFFER |
+            (direct_completion ? BAM_NVMF_DESC_F_DIRECT_COMPLETION : 0);
         request.nsid = 0;
         request.slba = starting_lba;
         request.nlb = (uint32_t)n_blocks;
@@ -1562,6 +1762,7 @@ int page_cache_remote_issue_request(page_cache_d_t* pc,
         request.byte_size = page_cache_remote_byte_size(pc, n_blocks);
         request.user_tag = request_state->user_tag;
         request.queue_hint = remote_queue;
+        request.metadata0 = direct_completion ? completion_context : 0;
 
         rc = gpu_request_ring_try_push_device(request_ring, &request);
         page_cache_remote_release_lock(request_lock);
@@ -1590,6 +1791,308 @@ int page_cache_remote_issue_request(page_cache_d_t* pc,
 
 __forceinline__
 __device__
+int page_cache_remote_issue_request(page_cache_d_t* pc,
+                                    const uint32_t queue_index,
+                                    const uint8_t opcode,
+                                    const uint64_t starting_lba,
+                                    const uint64_t n_blocks,
+                                    const unsigned long long pc_entry,
+                                    PageCacheRemoteRequest* request_state) {
+    return page_cache_remote_issue_request_impl(pc,
+                                                queue_index,
+                                                opcode,
+                                                starting_lba,
+                                                n_blocks,
+                                                pc_entry,
+                                                false,
+                                                0,
+                                                request_state);
+}
+
+__forceinline__
+__device__
+int page_cache_remote_issue_request_direct(page_cache_d_t* pc,
+                                           const uint32_t queue_index,
+                                           const uint8_t opcode,
+                                           const uint64_t starting_lba,
+                                           const uint64_t n_blocks,
+                                           const unsigned long long pc_entry,
+                                           const uint64_t completion_context,
+                                           PageCacheRemoteRequest* request_state) {
+    return page_cache_remote_issue_request_impl(pc,
+                                                queue_index,
+                                                opcode,
+                                                starting_lba,
+                                                n_blocks,
+                                                pc_entry,
+                                                true,
+                                                completion_context,
+                                                request_state);
+}
+
+/* All active lanes in the calling warp must execute this function.  Lanes
+ * with submit_request=false only participate in warp convergence.  Requests
+ * selecting the same remote queue are committed as one locked ring batch. */
+__forceinline__
+__device__
+int page_cache_remote_issue_request_direct_warp_batch(
+    page_cache_d_t* pc,
+    const bool submit_request,
+    const uint8_t opcode,
+    const uint64_t starting_lba,
+    const uint64_t n_blocks,
+    const unsigned long long pc_entry,
+    const uint64_t completion_context,
+    PageCacheRemoteRequest* request_state) {
+    const unsigned int warp_mask = __activemask();
+    const uint32_t lane = threadIdx.x & 31u;
+    bool lane_pending = submit_request;
+    int lane_rc = 0;
+    uint32_t retry_index = 0;
+    uint32_t lock_retry_count = 0;
+    GpuIoDesc request = {};
+
+    if (lane_pending && request_state == nullptr) {
+        lane_rc = -EINVAL;
+        lane_pending = false;
+    }
+    if (lane_pending &&
+        (pc == nullptr ||
+         pc->remote_request_rings == nullptr ||
+         pc->remote_queue_locks == nullptr ||
+         pc->remote_tag_counter == nullptr ||
+         pc->remote_queue_pair_count == 0 ||
+         pc->remote_direct_completion_generations == nullptr ||
+         pc->remote_direct_completion_slots == nullptr)) {
+        lane_rc = -EINVAL;
+        lane_pending = false;
+    }
+    if (lane_pending &&
+        completion_context >= pc->remote_direct_completion_slot_count) {
+        lane_rc = -ERANGE;
+        lane_pending = false;
+    }
+    if (lane_pending &&
+        pc->remote_direct_completion_generations[completion_context].load(
+            simt::memory_order_acquire) != 0) {
+        lane_rc = -EBUSY;
+        lane_pending = false;
+    }
+
+    /* Sequence-based request rings need no warp-level queue lock or batched
+     * producer-index publication.  Each submitting lane reserves its own slot
+     * atomically; non-submitting lanes can return immediately. */
+    if (pc != nullptr && pc->remote_request_rings != nullptr &&
+        pc->remote_queue_pair_count != 0 &&
+        (pc->remote_request_rings[0].flags &
+         BAM_GPU_RING_F_MPSC_SEQUENCE) != 0) {
+        if (!lane_pending) {
+            return lane_rc;
+        }
+        return page_cache_remote_issue_request_impl(pc,
+                                                    0,
+                                                    opcode,
+                                                    starting_lba,
+                                                    n_blocks,
+                                                    pc_entry,
+                                                    true,
+                                                    completion_context,
+                                                    request_state);
+    }
+
+    const unsigned int allocation_mask =
+        __ballot_sync(warp_mask, lane_pending);
+    if (allocation_mask != 0) {
+        const uint32_t allocation_leader =
+            (uint32_t)(__ffs((int)allocation_mask) - 1);
+        const uint32_t lower_lanes =
+            lane == 0 ? 0u : allocation_mask & ((1u << lane) - 1u);
+        const uint32_t lane_rank = (uint32_t)__popc(lower_lanes);
+        uint64_t tag_base = 0;
+
+        if (lane == allocation_leader) {
+            tag_base = pc->remote_tag_counter->fetch_add(
+                (uint64_t)__popc(allocation_mask),
+                simt::memory_order_relaxed);
+        }
+        tag_base = __shfl_sync(warp_mask, tag_base, allocation_leader);
+
+        if (lane_pending) {
+            request_state->opcode = opcode;
+            request_state->starting_lba = starting_lba;
+            request_state->n_blocks = n_blocks;
+            request_state->pc_entry = pc_entry;
+            request_state->user_tag = tag_base + lane_rank + 1;
+            request_state->direct_completion = true;
+            request_state->completion_context = completion_context;
+            request_state->completion_generation = request_state->user_tag;
+
+            request.opcode = opcode;
+            request.flags = BAM_NVMF_DESC_F_USE_GPU_BUFFER |
+                BAM_NVMF_DESC_F_DIRECT_COMPLETION;
+            request.nsid = 0;
+            request.slba = starting_lba;
+            request.nlb = (uint32_t)n_blocks;
+            request.buffer_id = pc->remote_buffer_id;
+            request.buffer_offset = ((uint64_t)pc_entry) * pc->page_size;
+            request.byte_size = page_cache_remote_byte_size(pc, n_blocks);
+            request.user_tag = request_state->user_tag;
+            request.metadata0 = completion_context;
+        }
+    }
+
+    while (__any_sync(warp_mask, lane_pending)) {
+        unsigned int pending_mask = __ballot_sync(warp_mask, lane_pending);
+        uint32_t remote_queue = 0;
+
+        if (lane_pending) {
+            remote_queue = page_cache_remote_retry_queue(
+                pc,
+                starting_lba ^ (uint64_t)pc_entry ^
+                    page_cache_remote_progress_thread_tag(),
+                retry_index);
+
+            const uint32_t candidate = remote_queue;
+            uint32_t selected = pc->remote_queue_pair_count;
+            int first_error = 0;
+            bool saw_draining = false;
+
+            for (uint32_t offset = 0;
+                 offset < pc->remote_queue_pair_count;
+                 ++offset) {
+                const uint32_t probe =
+                    (candidate + offset) % pc->remote_queue_pair_count;
+                const uint32_t state = page_cache_remote_queue_state(pc, probe);
+                if (state == BAM_NVMF_REMOTE_QUEUE_RUNNING) {
+                    selected = probe;
+                    break;
+                }
+                if (state == BAM_NVMF_REMOTE_QUEUE_DRAINING) {
+                    saw_draining = true;
+                } else if (first_error == 0) {
+                    first_error = page_cache_remote_queue_error(pc, probe);
+                }
+            }
+
+            if (selected == pc->remote_queue_pair_count) {
+                if (!saw_draining) {
+                    lane_rc = first_error != 0 ? first_error : -ESHUTDOWN;
+                    lane_pending = false;
+                } else {
+                    retry_index++;
+                    __nanosleep(page_cache_remote_poll_sleep_cycles(pc, 64));
+                }
+            } else {
+                remote_queue = selected;
+            }
+        }
+
+        pending_mask = __ballot_sync(warp_mask, lane_pending);
+        if (lane_pending) {
+            const unsigned int queue_lane_mask =
+                __match_any_sync(pending_mask, remote_queue);
+            const uint32_t queue_leader =
+                (uint32_t)(__ffs((int)queue_lane_mask) - 1);
+            GpuRingView* request_ring = &pc->remote_request_rings[remote_queue];
+            simt::atomic<uint64_t, simt::thread_scope_device>* request_lock =
+                &pc->remote_queue_locks[remote_queue];
+            int lock_acquired = 0;
+
+            if (lane == queue_leader) {
+                lock_acquired = page_cache_remote_take_lock(request_lock) ? 1 : 0;
+                if (lock_acquired == 0) {
+                    page_cache_remote_debug_inc(pc->remote_retry_eagain_count);
+                    page_cache_remote_debug_inc(pc->remote_submit_lock_eagain_count);
+                    page_cache_remote_debug_inc(
+                        &pc->remote_submit_lock_eagain_count_per_queue[remote_queue]);
+                }
+            }
+            lock_acquired =
+                __shfl_sync(queue_lane_mask, lock_acquired, queue_leader);
+
+            if (lock_acquired == 0) {
+                lock_retry_count++;
+                if (lane == queue_leader &&
+                    (lock_retry_count & 0x3F) == 0) {
+                    page_cache_remote_progress_completion_queue_with_transient_owner(
+                        pc,
+                        remote_queue,
+                        2,
+                        page_cache_remote_progress_thread_tag());
+                }
+                __nanosleep(page_cache_remote_poll_sleep_cycles(pc, 16));
+            } else {
+                int queue_running = 0;
+                int push_rc;
+
+                if (lane == queue_leader) {
+                    queue_running =
+                        page_cache_remote_queue_state(pc, remote_queue) ==
+                        BAM_NVMF_REMOTE_QUEUE_RUNNING;
+                }
+                queue_running =
+                    __shfl_sync(queue_lane_mask, queue_running, queue_leader);
+
+                if (queue_running == 0) {
+                    if (lane == queue_leader) {
+                        page_cache_remote_release_lock(request_lock);
+                    }
+                    retry_index++;
+                } else {
+                    request.queue_hint = remote_queue;
+                    push_rc = gpu_request_ring_try_push_warp_batch_device(
+                        request_ring,
+                        &request,
+                        queue_lane_mask);
+                    if (lane == queue_leader) {
+                        page_cache_remote_release_lock(request_lock);
+                    }
+
+                    if (push_rc == -EAGAIN) {
+                        if (lane == queue_leader) {
+                            page_cache_remote_debug_inc(pc->remote_retry_eagain_count);
+                            page_cache_remote_debug_inc(
+                                pc->remote_request_ring_full_eagain_count);
+                        }
+                        retry_index++;
+                        if (lane == queue_leader) {
+                            page_cache_remote_progress_completion_queue_with_transient_owner(
+                                pc,
+                                remote_queue,
+                                2,
+                                page_cache_remote_progress_thread_tag());
+                        }
+                        __nanosleep(page_cache_remote_poll_sleep_cycles(pc, 64));
+                    } else if (push_rc != 0) {
+                        lane_rc = push_rc;
+                        lane_pending = false;
+                    } else {
+                        request_state->remote_queue = remote_queue;
+                        if (lane == queue_leader) {
+                            page_cache_remote_debug_inc(
+                                pc->remote_submit_batch_count);
+                            page_cache_remote_debug_add(
+                                pc->remote_submit_batch_request_count,
+                                (uint64_t)__popc(queue_lane_mask));
+                        }
+                        page_cache_remote_debug_inc(pc->remote_issue_count);
+                        page_cache_remote_debug_inc(
+                            &pc->remote_issue_count_per_queue[remote_queue]);
+                        lane_pending = false;
+                        lock_retry_count = 0;
+                    }
+                }
+            }
+        }
+
+        __syncwarp(warp_mask);
+    }
+
+    return lane_rc;
+}
+
+__forceinline__
+__device__
 int page_cache_remote_try_finish_request(page_cache_d_t* pc,
                                          const uint32_t queue_index,
                                          const PageCacheRemoteRequest* request_state,
@@ -1601,10 +2104,17 @@ int page_cache_remote_try_finish_request(page_cache_d_t* pc,
 
     *done = false;
 
-    if (!page_cache_remote_try_read_completion_slot(pc,
-                                                    request_state->remote_queue,
-                                                    request_state->user_tag,
-                                                    completion)) {
+    const bool completion_ready = request_state->direct_completion ?
+        page_cache_remote_try_read_direct_completion(
+            pc,
+            request_state->completion_context,
+            request_state->completion_generation,
+            completion) :
+        page_cache_remote_try_read_completion_slot(pc,
+                                                   request_state->remote_queue,
+                                                   request_state->user_tag,
+                                                   completion);
+    if (!completion_ready) {
         page_cache_remote_debug_inc(pc->remote_try_finish_pending_count);
         return 0;
     }
@@ -1612,6 +2122,11 @@ int page_cache_remote_try_finish_request(page_cache_d_t* pc,
     *done = true;
 
     if (completion->user_tag != request_state->user_tag) {
+        return -EIO;
+    }
+    if (request_state->direct_completion &&
+        (((completion->flags & BAM_NVMF_CPL_F_DIRECT_COMPLETION) == 0) ||
+         completion->reserved0 != request_state->completion_context)) {
         return -EIO;
     }
 
@@ -2452,12 +2967,16 @@ struct page_cache_t {
     BufferPtr remote_completion_locks_buf;
     BufferPtr remote_completion_slot_tags_buf;
     BufferPtr remote_completion_slots_buf;
+    BufferPtr remote_direct_completion_generations_buf;
+    BufferPtr remote_direct_completion_slots_buf;
     BufferPtr remote_issue_count_buf;
     BufferPtr remote_issue_count_per_queue_buf;
     BufferPtr remote_try_finish_pending_count_buf;
     BufferPtr remote_retry_eagain_count_buf;
     BufferPtr remote_submit_lock_eagain_count_buf;
     BufferPtr remote_submit_lock_eagain_count_per_queue_buf;
+    BufferPtr remote_submit_batch_count_buf;
+    BufferPtr remote_submit_batch_request_count_buf;
     BufferPtr remote_request_ring_full_eagain_count_buf;
     BufferPtr remote_completion_status_eagain_count_buf;
     BufferPtr remote_mailbox_hit_count_buf;
@@ -2499,6 +3018,14 @@ struct page_cache_t {
             cuda_err_chk(cudaMemset(pdt.remote_submit_lock_eagain_count_per_queue, 0,
                                     pdt.remote_queue_lock_capacity *
                                         sizeof(simt::atomic<uint64_t, simt::thread_scope_device>)));
+        }
+        if (pdt.remote_submit_batch_count != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.remote_submit_batch_count, 0,
+                                    sizeof(*pdt.remote_submit_batch_count)));
+        }
+        if (pdt.remote_submit_batch_request_count != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.remote_submit_batch_request_count, 0,
+                                    sizeof(*pdt.remote_submit_batch_request_count)));
         }
         if (pdt.remote_request_ring_full_eagain_count != nullptr) {
             cuda_err_chk(cudaMemset(pdt.remote_request_ring_full_eagain_count, 0,
@@ -2566,6 +3093,18 @@ struct page_cache_t {
             cuda_err_chk(cudaMemcpy(&counters.submit_lock_eagain_count,
                                     pdt.remote_submit_lock_eagain_count,
                                     sizeof(counters.submit_lock_eagain_count),
+                                    cudaMemcpyDeviceToHost));
+        }
+        if (pdt.remote_submit_batch_count != nullptr) {
+            cuda_err_chk(cudaMemcpy(&counters.submit_batch_count,
+                                    pdt.remote_submit_batch_count,
+                                    sizeof(counters.submit_batch_count),
+                                    cudaMemcpyDeviceToHost));
+        }
+        if (pdt.remote_submit_batch_request_count != nullptr) {
+            cuda_err_chk(cudaMemcpy(&counters.submit_batch_request_count,
+                                    pdt.remote_submit_batch_request_count,
+                                    sizeof(counters.submit_batch_request_count),
                                     cudaMemcpyDeviceToHost));
         }
         if (pdt.remote_request_ring_full_eagain_count != nullptr) {
@@ -2661,12 +3200,17 @@ struct page_cache_t {
           pdt.remote_completion_locks = nullptr;
           pdt.remote_completion_slot_tags = nullptr;
           pdt.remote_completion_slots = nullptr;
+          pdt.remote_direct_completion_generations = nullptr;
+          pdt.remote_direct_completion_slots = nullptr;
+          pdt.remote_direct_completion_slot_count = 0;
           pdt.remote_issue_count = nullptr;
           pdt.remote_issue_count_per_queue = nullptr;
           pdt.remote_try_finish_pending_count = nullptr;
           pdt.remote_retry_eagain_count = nullptr;
           pdt.remote_submit_lock_eagain_count = nullptr;
           pdt.remote_submit_lock_eagain_count_per_queue = nullptr;
+          pdt.remote_submit_batch_count = nullptr;
+          pdt.remote_submit_batch_request_count = nullptr;
           pdt.remote_request_ring_full_eagain_count = nullptr;
           pdt.remote_completion_status_eagain_count = nullptr;
           pdt.remote_mailbox_hit_count = nullptr;
@@ -2726,6 +3270,15 @@ struct page_cache_t {
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_completion_locks_buf.get();
         cuda_err_chk(cudaMemset(pdt.remote_completion_locks, 0,
                                 queue_pair_count * sizeof(simt::atomic<uint64_t, simt::thread_scope_device>)));
+        const uint64_t direct_completion_slot_count =
+            static_cast<uint64_t>(queue_pair_count) * pdt.remote_completion_slot_count;
+        if (direct_completion_slot_count > pdt.remote_direct_completion_slot_count) {
+            throw error("page_cache_t: direct completion capacity is too small");
+        }
+        cuda_err_chk(cudaMemset(pdt.remote_direct_completion_generations,
+                                0,
+                                direct_completion_slot_count *
+                                    sizeof(simt::atomic<uint64_t, simt::thread_scope_device>)));
           cuda_err_chk(cudaMemset(pdt.remote_completion_slot_tags, 0,
                                   queue_pair_count * pdt.remote_completion_slot_count *
                                       sizeof(simt::atomic<uint64_t, simt::thread_scope_device>)));
@@ -2870,6 +3423,8 @@ struct page_cache_t {
             remote_queue_capacity_hint);
         uint32_t remote_completion_slot_count =
             std::max<uint32_t>(512, std::max<uint32_t>(1, completion_depth_hint) * 8);
+        uint64_t remote_direct_completion_slot_count =
+            static_cast<uint64_t>(remote_queue_lock_capacity) * remote_completion_slot_count;
 
         cuda_err_chk(cudaDeviceGetAttribute(&device_clock_rate_khz,
                                             cudaDevAttrClockRate,
@@ -2896,6 +3451,13 @@ struct page_cache_t {
             createBuffer(remote_queue_lock_capacity * pdt.remote_completion_slot_count *
                              sizeof(GpuCompletionDesc),
                          cudaDevice);
+        remote_direct_completion_generations_buf =
+            createBuffer(remote_direct_completion_slot_count *
+                             sizeof(simt::atomic<uint64_t, simt::thread_scope_device>),
+                         cudaDevice);
+        remote_direct_completion_slots_buf =
+            createBuffer(remote_direct_completion_slot_count * sizeof(GpuCompletionDesc),
+                         cudaDevice);
         remote_issue_count_buf = createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
         remote_issue_count_per_queue_buf =
             createBuffer(remote_queue_lock_capacity * sizeof(simt::atomic<uint64_t, simt::thread_scope_device>),
@@ -2909,6 +3471,10 @@ struct page_cache_t {
         remote_submit_lock_eagain_count_per_queue_buf =
             createBuffer(remote_queue_lock_capacity * sizeof(simt::atomic<uint64_t, simt::thread_scope_device>),
                          cudaDevice);
+        remote_submit_batch_count_buf =
+            createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
+        remote_submit_batch_request_count_buf =
+            createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
         remote_request_ring_full_eagain_count_buf =
             createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
         remote_completion_status_eagain_count_buf =
@@ -2946,6 +3512,12 @@ struct page_cache_t {
         pdt.remote_completion_slot_tags =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_completion_slot_tags_buf.get();
         pdt.remote_completion_slots = (GpuCompletionDesc*)remote_completion_slots_buf.get();
+        pdt.remote_direct_completion_generations =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)
+                remote_direct_completion_generations_buf.get();
+        pdt.remote_direct_completion_slots =
+            (GpuCompletionDesc*)remote_direct_completion_slots_buf.get();
+        pdt.remote_direct_completion_slot_count = remote_direct_completion_slot_count;
         pdt.remote_issue_count =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_issue_count_buf.get();
         pdt.remote_issue_count_per_queue =
@@ -2958,6 +3530,11 @@ struct page_cache_t {
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_submit_lock_eagain_count_buf.get();
         pdt.remote_submit_lock_eagain_count_per_queue =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_submit_lock_eagain_count_per_queue_buf.get();
+        pdt.remote_submit_batch_count =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_submit_batch_count_buf.get();
+        pdt.remote_submit_batch_request_count =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)
+                remote_submit_batch_request_count_buf.get();
         pdt.remote_request_ring_full_eagain_count =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_request_ring_full_eagain_count_buf.get();
         pdt.remote_completion_status_eagain_count =
@@ -3008,6 +3585,10 @@ struct page_cache_t {
         cuda_err_chk(cudaMemset(pdt.q_lock, 0, sizeof(*pdt.q_lock)));
         cuda_err_chk(cudaMemset(pdt.extra_reads, 0, sizeof(*pdt.extra_reads)));
         cuda_err_chk(cudaMemset(pdt.remote_tag_counter, 0, sizeof(*pdt.remote_tag_counter)));
+        cuda_err_chk(cudaMemset(pdt.remote_direct_completion_generations,
+                                0,
+                                pdt.remote_direct_completion_slot_count *
+                                    sizeof(*pdt.remote_direct_completion_generations)));
         cuda_err_chk(cudaMemset(pdt.remote_bounce_worker_blocks_done,
                                 0,
                                 sizeof(*pdt.remote_bounce_worker_blocks_done)));

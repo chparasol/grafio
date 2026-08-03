@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <cstring>
+#include <cstdlib>
 
 #include "buffer.h"
 #include "gpu_ioring.h"
@@ -14,6 +15,7 @@ struct PageCacheRemoteRingStorage {
     MappedBuffer request_state;
     MappedBuffer completion_state;
     MappedBuffer bounce_ack_state;
+    MappedBuffer request_slot_sequences;
 };
 
 class PageCacheRemoteRingSet {
@@ -22,6 +24,7 @@ public:
         : cuda_device_(cudaDevice)
         , queue_count_(queue_count)
         , ring_depth_(ring_depth)
+        , mpsc_request_ring_(mpsc_request_ring_enabled_from_env())
         , storages_(queue_count)
         , host_request_rings_(queue_count)
         , host_completion_rings_(queue_count)
@@ -38,6 +41,16 @@ public:
         queue_status_ = createMappedHostBuffer(queue_count_ * sizeof(GpuRemoteQueueStatus));
         std::memset(queue_status_.host_ptr, 0, queue_count_ * sizeof(GpuRemoteQueueStatus));
 
+        if (mpsc_request_ring_) {
+            request_mpsc_producer_positions_buf_ =
+                createBuffer(queue_count_ * sizeof(uint64_t), cuda_device_);
+            d_request_mpsc_producer_positions_ =
+                static_cast<uint64_t*>(request_mpsc_producer_positions_buf_.get());
+            cuda_err_chk(cudaMemset(d_request_mpsc_producer_positions_,
+                                    0,
+                                    queue_count_ * sizeof(uint64_t)));
+        }
+
         for (uint32_t i = 0; i < queue_count_; ++i) {
             GpuRingView host_request = {};
             GpuRingView host_completion = {};
@@ -53,10 +66,24 @@ public:
             storages_[i].completion_state = createMappedHostBuffer(sizeof(GpuRingState));
             storages_[i].bounce_ack_state = createMappedHostBuffer(sizeof(GpuRingState));
 
-            if (gpu_request_ring_init(&host_request,
-                                      (GpuIoDesc*)storages_[i].request_descs.host_ptr,
-                                      (GpuRingState*)storages_[i].request_state.host_ptr,
-                                      ring_depth_) != 0) {
+            int request_init_rc;
+            if (mpsc_request_ring_) {
+                storages_[i].request_slot_sequences =
+                    createMappedHostBuffer(ring_depth_ * sizeof(uint64_t));
+                request_init_rc = gpu_request_ring_init_mpsc(
+                    &host_request,
+                    (GpuIoDesc*)storages_[i].request_descs.host_ptr,
+                    (GpuRingState*)storages_[i].request_state.host_ptr,
+                    (uint64_t*)storages_[i].request_slot_sequences.host_ptr,
+                    ring_depth_);
+            } else {
+                request_init_rc = gpu_request_ring_init(
+                    &host_request,
+                    (GpuIoDesc*)storages_[i].request_descs.host_ptr,
+                    (GpuRingState*)storages_[i].request_state.host_ptr,
+                    ring_depth_);
+            }
+            if (request_init_rc != 0) {
                 throw error("PageCacheRemoteRingSet: gpu_request_ring_init failed");
             }
 
@@ -78,6 +105,13 @@ public:
             device_request.state = (GpuRingState*)storages_[i].request_state.device_ptr;
             device_request.depth = ring_depth_;
             device_request.desc_size = sizeof(GpuIoDesc);
+            device_request.flags = host_request.flags;
+            if (mpsc_request_ring_) {
+                device_request.slot_sequences =
+                    (uint64_t*)storages_[i].request_slot_sequences.device_ptr;
+                device_request.mpsc_producer_pos =
+                    d_request_mpsc_producer_positions_ + i;
+            }
 
             device_completion.descs = storages_[i].completion_descs.device_ptr;
             device_completion.state = (GpuRingState*)storages_[i].completion_state.device_ptr;
@@ -124,6 +158,7 @@ public:
 
     uint32_t queue_count() const { return queue_count_; }
     uint32_t ring_depth() const { return ring_depth_; }
+    bool uses_mpsc_request_ring() const { return mpsc_request_ring_; }
 
     const GpuRingView* host_request_rings() const { return host_request_rings_.data(); }
     const GpuRingView* host_completion_rings() const { return host_completion_rings_.data(); }
@@ -156,9 +191,24 @@ public:
     const GpuRingView* host_completion_device_views() const { return device_completion_rings_.data(); }
 
 private:
+    static bool mpsc_request_ring_enabled_from_env() {
+        const char* value = std::getenv("BAM_REMOTE_MPSC_REQUEST_RING");
+        if (value == nullptr || *value == '\0') {
+            return true;
+        }
+        return std::strcmp(value, "0") != 0 &&
+               std::strcmp(value, "false") != 0 &&
+               std::strcmp(value, "FALSE") != 0 &&
+               std::strcmp(value, "no") != 0 &&
+               std::strcmp(value, "NO") != 0 &&
+               std::strcmp(value, "off") != 0 &&
+               std::strcmp(value, "OFF") != 0;
+    }
+
     uint32_t cuda_device_;
     uint32_t queue_count_;
     uint32_t ring_depth_;
+    bool mpsc_request_ring_;
     std::vector<PageCacheRemoteRingStorage> storages_;
     std::vector<GpuRingView> host_request_rings_;
     std::vector<GpuRingView> host_completion_rings_;
@@ -168,9 +218,11 @@ private:
     std::vector<GpuRingView> device_bounce_ack_rings_;
     MappedBuffer queue_status_;
     BufferPtr request_rings_buf_;
+    BufferPtr request_mpsc_producer_positions_buf_;
     BufferPtr completion_rings_buf_;
     BufferPtr bounce_ack_rings_buf_;
     GpuRingView* d_request_rings_ = nullptr;
+    uint64_t* d_request_mpsc_producer_positions_ = nullptr;
     GpuRingView* d_completion_rings_ = nullptr;
     GpuRingView* d_bounce_ack_rings_ = nullptr;
 };

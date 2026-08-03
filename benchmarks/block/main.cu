@@ -124,7 +124,28 @@ remote_async_window_from_env()
     parsed = std::strtoull(value, &end, 0);
     if (errno != 0 || end == value || end == nullptr || *end != '\0') {
         throw error(
-            "BAM_REMOTE_ASYNC_WINDOW must be zero or an even positive request count");
+            "BAM_REMOTE_ASYNC_WINDOW must be zero (automatic) or a positive request count");
+    }
+
+    return static_cast<uint64_t>(parsed);
+}
+
+static uint64_t
+remote_async_threads_from_env()
+{
+    const char* value = std::getenv("BAM_REMOTE_ASYNC_THREADS");
+    char* end = nullptr;
+    unsigned long long parsed;
+
+    if (value == nullptr || *value == '\0') {
+        return 0;
+    }
+
+    errno = 0;
+    parsed = std::strtoull(value, &end, 0);
+    if (errno != 0 || end == value || end == nullptr || *end != '\0') {
+        throw error(
+            "BAM_REMOTE_ASYNC_THREADS must be zero (automatic) or a positive thread count");
     }
 
     return static_cast<uint64_t>(parsed);
@@ -447,6 +468,8 @@ void random_remote_access_kernel(page_cache_d_t* pc,
 
 struct RemoteAsyncPending {
     PageCacheRemoteRequest request;
+    uint64_t context_id;
+    uint64_t generation;
     uint64_t request_id;
     uint64_t starting_lba;
     unsigned long long pc_entry;
@@ -459,9 +482,11 @@ __global__ __launch_bounds__(64,16)
 void gpu_direct_async_kernel(page_cache_d_t* pc,
                              uint32_t req_size,
                              uint64_t active_threads,
+                             uint64_t async_window,
                              uint64_t target_ops,
                              const uint64_t* assignment,
                              uint8_t opcode,
+                             bool warp_batch_submit,
                              unsigned long long* submitted_count,
                              unsigned long long* completed_count) {
     static_assert(AsyncDepth == 2 || AsyncDepth == 4 || AsyncDepth == 8,
@@ -485,33 +510,75 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
     const uint32_t sector_size = pc->remote_sector_size;
     const uint64_t n_blocks = req_size / sector_size;
     RemoteAsyncPending pending[AsyncDepth] = {};
+    uint32_t owned_slot_count = 0;
+    for (uint64_t context_id = tid;
+         context_id < async_window && owned_slot_count < AsyncDepth;
+         context_id += active_threads) {
+        pending[owned_slot_count].context_id = context_id;
+        pending[owned_slot_count].pc_entry =
+            static_cast<unsigned long long>(context_id);
+        owned_slot_count++;
+    }
+
+    if (owned_slot_count == 0) {
+        return;
+    }
+
+    const unsigned int warp_mask = __activemask();
     uint64_t next_request_id = tid;
     uint32_t pending_count = 0;
     uint32_t empty_progress_backoff = 0;
 
-    while (next_request_id < target_ops || pending_count != 0) {
+    while (__any_sync(warp_mask,
+                      next_request_id < target_ops || pending_count != 0)) {
+        /* Every live lane visits every compile-time slot so the issue helper
+         * can form queue-local warp batches even when ownership and completion
+         * timing differ between lanes. */
         for (uint32_t slot = 0; slot < AsyncDepth; ++slot) {
-            if (pending[slot].active || next_request_id >= target_ops) {
+            const bool submit_request =
+                slot < owned_slot_count &&
+                !pending[slot].active &&
+                next_request_id < target_ops;
+            const uint64_t request_id = submit_request ? next_request_id : 0;
+            const uint64_t dataset_page = submit_request ?
+                (assignment == nullptr ? request_id : assignment[request_id]) :
+                0;
+            const uint64_t starting_lba = submit_request ?
+                (dataset_page * static_cast<uint64_t>(req_size)) / sector_size :
+                0;
+            const uint64_t context_id = submit_request ?
+                pending[slot].context_id :
+                0;
+            const unsigned long long pc_entry = submit_request ?
+                pending[slot].pc_entry :
+                0;
+            int rc = 0;
+            if (warp_batch_submit) {
+                rc = page_cache_remote_issue_request_direct_warp_batch(
+                    pc,
+                    submit_request,
+                    opcode,
+                    starting_lba,
+                    n_blocks,
+                    pc_entry,
+                    context_id,
+                    &pending[slot].request);
+            } else if (submit_request) {
+                rc = page_cache_remote_issue_request_direct(
+                    pc,
+                    0,
+                    opcode,
+                    starting_lba,
+                    n_blocks,
+                    pc_entry,
+                    context_id,
+                    &pending[slot].request);
+            }
+            if (!submit_request) {
                 continue;
             }
-
-            const uint64_t request_id = next_request_id;
-            const uint64_t dataset_page =
-                assignment == nullptr ? request_id : assignment[request_id];
-            const uint64_t starting_lba =
-                (dataset_page * static_cast<uint64_t>(req_size)) / sector_size;
-            const unsigned long long pc_entry =
-                static_cast<unsigned long long>(tid * AsyncDepth + slot);
-
-            int rc = page_cache_remote_issue_request(pc,
-                                                     0,
-                                                     opcode,
-                                                     starting_lba,
-                                                     n_blocks,
-                                                     pc_entry,
-                                                     &pending[slot].request);
             if (rc != 0) {
-                page_cache_remote_fail("async page_cache_remote_issue_request failed",
+                page_cache_remote_fail("async warp-batch request submission failed",
                                        0,
                                        opcode,
                                        starting_lba,
@@ -521,9 +588,10 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
                 return;
             }
 
+            pending[slot].generation =
+                pending[slot].request.completion_generation;
             pending[slot].request_id = request_id;
             pending[slot].starting_lba = starting_lba;
-            pending[slot].pc_entry = pc_entry;
             pending[slot].opcode = opcode;
             pending[slot].active = true;
             pending_count++;
@@ -532,7 +600,7 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
         }
 
         bool completed_any = false;
-        for (uint32_t slot = 0; slot < AsyncDepth; ++slot) {
+        for (uint32_t slot = 0; slot < owned_slot_count; ++slot) {
             if (!pending[slot].active) {
                 continue;
             }
@@ -584,7 +652,7 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
         if (!completed_any && pending_count != 0) {
             bool progressed_any = false;
 
-            for (uint32_t slot = 0; slot < AsyncDepth; ++slot) {
+            for (uint32_t slot = 0; slot < owned_slot_count; ++slot) {
                 if (!pending[slot].active) {
                     continue;
                 }
@@ -667,6 +735,20 @@ int main(int argc, char** argv) {
         const bool remote_async_enabled = remote_async_depth > 1;
         const uint64_t requested_remote_async_window =
             remote_async_window_from_env();
+        const uint64_t requested_remote_async_threads =
+            remote_async_threads_from_env();
+        const char* warp_batch_submit_env =
+            std::getenv("BAM_REMOTE_WARP_BATCH_SUBMIT");
+        const bool remote_warp_batch_submit =
+            warp_batch_submit_env == nullptr ?
+                true :
+                env_flag_enabled("BAM_REMOTE_WARP_BATCH_SUBMIT");
+        const char* mpsc_request_ring_env =
+            std::getenv("BAM_REMOTE_MPSC_REQUEST_RING");
+        const bool remote_mpsc_request_ring =
+            mpsc_request_ring_env == nullptr ?
+                true :
+                env_flag_enabled("BAM_REMOTE_MPSC_REQUEST_RING");
 
         input_f = settings.input;
 
@@ -732,6 +814,7 @@ int main(int argc, char** argv) {
         uint64_t b_size = settings.blkSize;//64;
         uint64_t g_size = (settings.numThreads + b_size - 1)/b_size;//80*16;
         uint64_t active_threads = settings.numThreads;
+        uint64_t configured_remote_async_window = 0;
 
         if (remote_async_enabled && settings.remoteTrid == nullptr) {
             throw error("BAM_REMOTE_ASYNC_DEPTH=2, 4, or 8 requires the remote backend");
@@ -834,10 +917,14 @@ int main(int argc, char** argv) {
                     remote_opts.max_outstanding;
                 const uint64_t request_ring_capacity =
                     static_cast<uint64_t>(remote_opts.worker_count) *
-                    (remote_opts.ring_depth - 1);
+                    (remote_mpsc_request_ring ?
+                         remote_opts.ring_depth :
+                         (remote_opts.ring_depth - 1));
                 const uint64_t completion_slot_capacity =
                     static_cast<uint64_t>(remote_opts.worker_count) *
                     h_pc->pdt.remote_completion_slot_count;
+                const uint64_t direct_completion_slot_capacity =
+                    h_pc->pdt.remote_direct_completion_slot_count;
                 const bool explicit_async_window =
                     requested_remote_async_window != 0;
                 const uint64_t configured_async_window =
@@ -845,19 +932,14 @@ int main(int argc, char** argv) {
                         requested_remote_async_window :
                         bridge_capacity;
 
-                if (configured_async_window < async_depth ||
-                    configured_async_window % async_depth != 0) {
+                if (configured_async_window < async_depth) {
                     throw error(
-                        string("BAM_REMOTE_ASYNC_WINDOW must be a multiple of async depth ") +
-                        std::to_string(async_depth) + " and at least that large");
+                        string("BAM_REMOTE_ASYNC_WINDOW must be at least async depth ") +
+                        std::to_string(async_depth));
                 }
                 if (configured_async_window > n_pages) {
                     throw error(
                         "BAM_REMOTE_ASYNC_WINDOW exceeds the allocated page-cache entries");
-                }
-                if (configured_async_window / async_depth > settings.numThreads) {
-                    throw error(
-                        "BAM_REMOTE_ASYNC_WINDOW requires more GPU threads than --threads");
                 }
                 if (configured_async_window > request_ring_capacity) {
                     throw error(
@@ -867,10 +949,45 @@ int main(int argc, char** argv) {
                     throw error(
                         "BAM_REMOTE_ASYNC_WINDOW exceeds aggregate completion-slot capacity");
                 }
+                if (configured_async_window > direct_completion_slot_capacity) {
+                    throw error(
+                        "BAM_REMOTE_ASYNC_WINDOW exceeds direct completion-slot capacity");
+                }
 
-                active_threads = std::min<uint64_t>(
-                    configured_async_window / async_depth,
-                    target_ops);
+                const uint64_t minimum_async_threads =
+                    configured_async_window / async_depth +
+                    (configured_async_window % async_depth != 0 ? 1 : 0);
+                const uint64_t maximum_async_threads =
+                    std::min<uint64_t>(configured_async_window,
+                                       settings.numThreads);
+                if (minimum_async_threads > maximum_async_threads) {
+                    throw error(
+                        "BAM_REMOTE_ASYNC_WINDOW requires more GPU threads than --threads");
+                }
+
+                constexpr uint64_t preferred_async_threads = 256;
+                const uint64_t automatic_async_threads =
+                    std::clamp<uint64_t>(preferred_async_threads,
+                                         minimum_async_threads,
+                                         maximum_async_threads);
+                const bool explicit_async_threads =
+                    requested_remote_async_threads != 0;
+                const uint64_t configured_async_threads =
+                    explicit_async_threads ?
+                        requested_remote_async_threads :
+                        automatic_async_threads;
+                if (configured_async_threads < minimum_async_threads ||
+                    configured_async_threads > maximum_async_threads) {
+                    throw error(
+                        string("BAM_REMOTE_ASYNC_THREADS must be in [") +
+                        std::to_string(minimum_async_threads) + ", " +
+                        std::to_string(maximum_async_threads) + "] for the configured "
+                        "window, depth, and --threads");
+                }
+
+                configured_remote_async_window = configured_async_window;
+                active_threads = std::min<uint64_t>(configured_async_threads,
+                                                    target_ops);
                 if (active_threads == 0) {
                     throw error(
                         "remote async mode has no safe active threads; "
@@ -882,18 +999,43 @@ int main(int argc, char** argv) {
                 std::cout << "remote async mode depth=" << async_depth
                           << " operation="
                           << (settings.accessType == WRITE ? "write" : "read")
+                          << " completion_mode=direct_slot"
+                          << " completion_drain_mode=opportunistic"
+                          << " generation_source=user_tag"
+                          << " submit_mode="
+                          << (remote_mpsc_request_ring ?
+                                  "mpsc_sequence" :
+                                  (remote_warp_batch_submit ?
+                                       "warp_batch" :
+                                       "per_request_lock"))
                           << " requested_threads=" << settings.numThreads
                           << " effective_threads=" << active_threads
-                          << " async_window=" << (active_threads * async_depth)
+                          << " configured_async_threads="
+                          << configured_async_threads
+                          << " async_threads_source="
+                          << (explicit_async_threads ? "BAM_REMOTE_ASYNC_THREADS" :
+                                                       "clamp(preferred,min,max)")
+                          << " preferred_async_threads="
+                          << preferred_async_threads
+                          << " minimum_async_threads=" << minimum_async_threads
+                          << " maximum_async_threads=" << maximum_async_threads
+                          << " contexts_per_thread_min="
+                          << (configured_async_window / configured_async_threads)
+                          << " contexts_per_thread_max="
+                          << (configured_async_window / configured_async_threads +
+                              (configured_async_window % configured_async_threads != 0 ? 1 : 0))
+                          << " async_window=" << configured_async_window
                           << " configured_async_window=" << configured_async_window
                           << " async_window_source="
                           << (explicit_async_window ? "BAM_REMOTE_ASYNC_WINDOW" :
                                                       "bridge_capacity")
-                          << " required_entries=" << (active_threads * async_depth)
+                          << " required_entries=" << configured_async_window
                           << " allocated_entries=" << n_pages
                           << " bridge_capacity=" << bridge_capacity
                           << " request_ring_capacity=" << request_ring_capacity
                           << " completion_slot_capacity=" << completion_slot_capacity
+                          << " direct_completion_slot_capacity="
+                          << direct_completion_slot_capacity
                           << " completion_slots_per_worker="
                           << h_pc->pdt.remote_completion_slot_count
                           << std::endl;
@@ -1028,9 +1170,11 @@ int main(int argc, char** argv) {
                     d_pc,
                     page_size,
                     active_threads,
+                    configured_remote_async_window,
                     target_ops,
                     settings.random ? d_assignment : nullptr,
                     remote_async_opcode,
+                    remote_warp_batch_submit,
                     d_submitted_count,
                     d_req_count);
             } else if (remote_async_depth == 4) {
@@ -1038,9 +1182,11 @@ int main(int argc, char** argv) {
                     d_pc,
                     page_size,
                     active_threads,
+                    configured_remote_async_window,
                     target_ops,
                     settings.random ? d_assignment : nullptr,
                     remote_async_opcode,
+                    remote_warp_batch_submit,
                     d_submitted_count,
                     d_req_count);
             } else if (remote_async_depth == 8) {
@@ -1048,9 +1194,11 @@ int main(int argc, char** argv) {
                     d_pc,
                     page_size,
                     active_threads,
+                    configured_remote_async_window,
                     target_ops,
                     settings.random ? d_assignment : nullptr,
                     remote_async_opcode,
+                    remote_warp_batch_submit,
                     d_submitted_count,
                     d_req_count);
             } else if (settings.random) {
@@ -1203,6 +1351,8 @@ int main(int argc, char** argv) {
             uint64_t bounce_buffer_eagain_delta;
             uint64_t transport_submit_eagain_delta;
             uint64_t completion_ring_full_delta;
+            uint64_t submit_batch_delta;
+            uint64_t submit_batch_request_delta;
 
             if (remote_async_enabled) {
                 const auto counter_deadline =
@@ -1245,6 +1395,12 @@ int main(int argc, char** argv) {
 
             const uint64_t gpu_issue_delta =
                 remote_debug_after.issue_count - remote_debug_before.issue_count;
+            submit_batch_delta =
+                remote_debug_after.submit_batch_count -
+                remote_debug_before.submit_batch_count;
+            submit_batch_request_delta =
+                remote_debug_after.submit_batch_request_count -
+                remote_debug_before.submit_batch_request_count;
             std::cout << "remote I/O counts"
                       << " target=" << target_ops
                       << " gpu_submitted=" << gpu_issue_delta
@@ -1261,7 +1417,14 @@ int main(int argc, char** argv) {
                     "remote async count mismatch: GPU and CPU/SPDK business I/O "
                     "counts must all equal target_ops");
             }
-
+            if (remote_async_enabled && !remote_mpsc_request_ring &&
+                remote_warp_batch_submit &&
+                (submit_batch_delta == 0 ||
+                 submit_batch_request_delta != target_ops)) {
+                throw error(
+                    "remote warp-batch count mismatch: committed batch requests "
+                    "must equal target_ops");
+            }
             std::cout << "remote active_workers=" << active_workers
                       << "/" << remote_service->worker_count() << std::endl;
             std::cout << "remote debug issue_delta="
@@ -1272,6 +1435,14 @@ int main(int argc, char** argv) {
                       << (remote_debug_after.retry_eagain_count - remote_debug_before.retry_eagain_count)
                       << " submit_lock_eagain_delta="
                       << (remote_debug_after.submit_lock_eagain_count - remote_debug_before.submit_lock_eagain_count)
+                      << " submit_batch_delta=" << submit_batch_delta
+                      << " submit_batch_request_delta="
+                      << submit_batch_request_delta
+                      << " submit_batch_avg="
+                      << (submit_batch_delta != 0 ?
+                              static_cast<double>(submit_batch_request_delta) /
+                                  static_cast<double>(submit_batch_delta) :
+                              0.0)
                       << " request_ring_full_eagain_delta="
                       << (remote_debug_after.request_ring_full_eagain_count -
                           remote_debug_before.request_ring_full_eagain_count)
