@@ -14,6 +14,7 @@
 
 #include "util.h"
 #include "host_util.h"
+#include "page_cache_stats.h"
 #include "gpu_ioring.h"
 #include "nvm_types.h"
 #include "nvm_util.h"
@@ -4645,6 +4646,23 @@ struct array_d_t {
 };
 
 template<typename T>
+static __global__
+void reset_range_stats_kernel(range_d_t<T>* ranges, uint64_t n_ranges)
+{
+    const uint64_t index =
+        static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (index >= n_ranges) {
+        return;
+    }
+
+    ranges[index].access_cnt.store(0, simt::memory_order_relaxed);
+    ranges[index].hit_cnt.store(0, simt::memory_order_relaxed);
+    ranges[index].miss_cnt.store(0, simt::memory_order_relaxed);
+    ranges[index].read_io_cnt.store(0, simt::memory_order_relaxed);
+}
+
+template<typename T>
 struct array_t {
     array_d_t<T> adt;
 
@@ -4657,17 +4675,48 @@ struct array_t {
     BufferPtr d_ranges_buff;
     BufferPtr d_d_ranges_buff;
 
-    void print_reset_stats(void) {
-        std::vector<range_d_t<T>> rdt(adt.n_ranges);
-        //range_d_t<T>* rdt = new range_d_t<T>[adt.n_ranges];
-        cuda_err_chk(cudaMemcpy(rdt.data(), adt.d_ranges, adt.n_ranges*sizeof(range_d_t<T>), cudaMemcpyDeviceToHost));
-        for (size_t i = 0; i < adt.n_ranges; i++) {
-            rdt[i].read_io_cnt = 0;
-            rdt[i].access_cnt = 0;
-            rdt[i].miss_cnt = 0;
-            rdt[i].hit_cnt = 0;
+    RangeStats snapshot_stats() const {
+        std::vector<range_d_t<T>> ranges(adt.n_ranges);
+
+        if (adt.n_ranges != 0) {
+            cuda_err_chk(cudaMemcpy(ranges.data(),
+                                    adt.d_ranges,
+                                    adt.n_ranges * sizeof(range_d_t<T>),
+                                    cudaMemcpyDeviceToHost));
         }
-        cuda_err_chk(cudaMemcpy(adt.d_ranges, rdt.data(), adt.n_ranges*sizeof(range_d_t<T>), cudaMemcpyHostToDevice));
+
+        RangeStats total = {};
+        for (size_t i = 0; i < adt.n_ranges; ++i) {
+            total.logical_accesses +=
+                ranges[i].access_cnt.load(simt::memory_order_relaxed);
+            total.hit_accesses +=
+                ranges[i].hit_cnt.load(simt::memory_order_relaxed);
+            total.miss_accesses +=
+                ranges[i].miss_cnt.load(simt::memory_order_relaxed);
+            total.cache_fill_reads +=
+                ranges[i].read_io_cnt.load(simt::memory_order_relaxed);
+        }
+
+        return total;
+    }
+
+    void reset_stats(cudaStream_t stream = 0) {
+        if (adt.n_ranges == 0) {
+            return;
+        }
+
+        constexpr uint32_t threads = 128;
+        const uint32_t blocks = static_cast<uint32_t>(
+            (adt.n_ranges + threads - 1) / threads);
+        reset_range_stats_kernel<<<blocks, threads, 0, stream>>>(
+            adt.d_ranges, adt.n_ranges);
+        cuda_err_chk(cudaGetLastError());
+    }
+
+    // Compatibility for benchmarks that have not migrated to snapshot_stats().
+    void print_reset_stats(void) {
+        reset_stats();
+        cuda_err_chk(cudaStreamSynchronize(0));
     }
 
     array_t(const uint64_t num_elems, const uint64_t disk_start_offset, const std::vector<range_t<T>*>& ranges, uint32_t cudaDevice) {

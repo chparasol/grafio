@@ -61,6 +61,12 @@ struct Settings
     const char*     remoteTrid;
     uint32_t        remoteNsid;
     uint32_t        remoteWorkerCount;
+    uint32_t        remoteQueueDepth;
+    uint32_t        remoteQueueRequests;
+    uint32_t        remoteMaxOutstanding;
+    uint32_t        remoteRingDepth;
+    uint32_t        remoteSubmitBatch;
+    uint32_t        remoteCompletionBatch;
     int32_t         spdkShmId;
     uint32_t        spdkMemSizeMb;
     bool            spdkHugepageSingleSegments;
@@ -293,10 +299,10 @@ static string helpString(const string& /*name*/, OptionMap& options)
     ostringstream s;
 
     s << "" << left
-        << setw(16) << "OPTION"
+        << setw(32) << "OPTION"
         << setw(2) << " "
         << setw(16) << "TYPE"
-        << setw(14) << "DEFAULT"
+        << setw(10) << "DEFAULT"
         << setw(36) << "DESCRIPTION"
         << endl;
 
@@ -304,9 +310,9 @@ static string helpString(const string& /*name*/, OptionMap& options)
     {
         const auto& opt = optPair.second;
         s << "  " << left
-            << setw(16) << opt->name
+            << setw(32) << opt->name
             << setw(16) << opt->type
-            << setw(14) << (opt->defaultValue != nullptr ? opt->defaultValue : "")
+            << setw(10) << (opt->defaultValue != nullptr ? opt->defaultValue : "")
             << setw(36) << opt->description
             << endl;
     }
@@ -389,6 +395,10 @@ void Settings::parseArguments(int argc, char** argv)
         OPT_SCAN_BYTES = 1000,
         OPT_CACHE_BYTES,
         OPT_DATASET_BYTES,
+        OPT_REMOTE_MAX_OUTSTANDING,
+        OPT_REMOTE_RING_DEPTH,
+        OPT_REMOTE_SUBMIT_BATCH,
+        OPT_REMOTE_COMPLETION_BATCH,
     };
     OptionMap parsers = {
 #ifdef __DIS_CLUSTER__
@@ -417,7 +427,13 @@ void Settings::parseArguments(int argc, char** argv)
         {'S', OptionPtr(new Option<uint64_t>(stride, "number", "STRIDE", "Hashing stride factor for cc. It is calculated as P = stride. Assumes power of 2", "1"))},
         {'R', OptionPtr(new Option<const char*>(remoteTrid, "trid", "remote_trid", "NVMe-oF transport id string"))},
         {'N', OptionPtr(new Option<uint32_t>(remoteNsid, "identifier", "remote_nsid", "remote namespace id", "0"))},
-        {'W', OptionPtr(new Option<uint32_t>(remoteWorkerCount, "count", "remote_workers", "number of remote SPDK workers/qpairs (0=num_queues)", "0"))},
+        {'W', OptionPtr(new Option<uint32_t>(remoteWorkerCount, "count", "remote_workers", "number of remote SPDK workers/qpairs", "4"))},
+        {'D', OptionPtr(new Option<uint32_t>(remoteQueueDepth, "count", "remote_queue_depth", "SPDK NVMe-oF I/O QPair queue depth", "256"))},
+        {'X', OptionPtr(new Option<uint32_t>(remoteQueueRequests, "count", "remote_queue_requests", "SPDK request objects allocated per remote QPair", "512"))},
+        {OPT_REMOTE_MAX_OUTSTANDING, OptionPtr(new Option<uint32_t>(remoteMaxOutstanding, "count", "remote_max_outstanding", "maximum outstanding bridge requests per remote worker", "32"))},
+        {OPT_REMOTE_RING_DEPTH, OptionPtr(new Option<uint32_t>(remoteRingDepth, "count", "remote_ring_depth", "GPU/CPU request and completion ring depth", "1024"))},
+        {OPT_REMOTE_SUBMIT_BATCH, OptionPtr(new Option<uint32_t>(remoteSubmitBatch, "count", "remote_submit_batch", "maximum requests submitted per remote worker service pass", "32"))},
+        {OPT_REMOTE_COMPLETION_BATCH, OptionPtr(new Option<uint32_t>(remoteCompletionBatch, "count", "remote_completion_batch", "maximum completions polled per remote worker service pass", "32"))},
         {'I', OptionPtr(new Option<int32_t>(spdkShmId, "identifier", "spdk_shm_id", "SPDK shared memory id", "-1"))},
         {'M', OptionPtr(new Option<uint32_t>(spdkMemSizeMb, "count", "spdk_mem_mb", "SPDK memory size in MB", "0"))},
         {'U', OptionPtr(new Option<bool>(spdkHugepageSingleSegments, "bool", "spdk_single_seg", "SPDK hugepage single segments", "false"))},
@@ -524,7 +540,13 @@ Settings::Settings()
     stride = 1;
     remoteTrid = nullptr;
     remoteNsid = 0;
-    remoteWorkerCount = 0;
+    remoteWorkerCount = 4;
+    remoteQueueDepth = 256;
+    remoteQueueRequests = 512;
+    remoteMaxOutstanding = 32;
+    remoteRingDepth = 1024;
+    remoteSubmitBatch = 32;
+    remoteCompletionBatch = 32;
     spdkShmId = -1;
     spdkMemSizeMb = 0;
     spdkHugepageSingleSegments = false;

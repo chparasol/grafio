@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <random>
 #include <fcntl.h>
 #include <unistd.h>
@@ -90,11 +91,6 @@ make_remote_service_opts(const Settings& settings,
                          const uint32_t page_size)
 {
     PageCacheRemoteServiceOpts opts = {};
-    const uint32_t queue_depth = static_cast<uint32_t>(settings.queueDepth);
-    // Preserve the original cache-benchmark depth by default.  A larger ring is
-    // still available for controlled A/B tests, for example:
-    // BAM_REMOTE_RING_DEPTH=1024 ./spdk-nvmf-cache-bench ...
-    const uint32_t default_ring_depth = std::max<uint32_t>(128, queue_depth + 1);
 
     opts.name = "nvm_cache_bench_remote";
     opts.trid = settings.remoteTrid;
@@ -104,11 +100,15 @@ make_remote_service_opts(const Settings& settings,
     opts.mem_size_mb = static_cast<int>(settings.spdkMemSizeMb);
     opts.hugepage_single_segments = settings.spdkHugepageSingleSegments;
     opts.worker_count = remote_worker_count;
-    opts.max_outstanding = queue_depth;
-    opts.ring_depth = env_u32_or("BAM_REMOTE_RING_DEPTH", default_ring_depth);
-    opts.submit_batch = queue_depth;
-    opts.completion_batch = queue_depth;
-    opts.bounce_buffer_count = queue_depth;
+    opts.remote_queue_depth = settings.remoteQueueDepth;
+    opts.remote_queue_requests = settings.remoteQueueRequests;
+    opts.max_outstanding = settings.remoteMaxOutstanding;
+    opts.ring_depth = settings.remoteRingDepth;
+    opts.submit_batch = settings.remoteSubmitBatch;
+    opts.completion_batch = settings.remoteCompletionBatch;
+    opts.bounce_buffer_count = env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", 128);
+    opts.bounce_copy_timeout_ms =
+        env_u32_or("BAM_REMOTE_BOUNCE_COPY_TIMEOUT_MS", 30000);
     opts.page_size = page_size;
     opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
     opts.enable_cooperative_gpu_bounce = !opts.enable_gpu_direct;
@@ -290,12 +290,13 @@ int main(int argc, char** argv) {
 
         cuda_err_chk(cudaSetDevice(settings.cudaDevice));
         const bool remote_debug_verbose = env_flag_enabled("BAM_REMOTE_DEBUG_VERBOSE");
-        std::vector<Controller*> ctrls(settings.n_ctrls);
-        uint32_t remote_worker_count = settings.remoteWorkerCount != 0 ?
-            settings.remoteWorkerCount :
-            static_cast<uint32_t>(settings.numQueues);
-        for (size_t i = 0 ; i < settings.n_ctrls; i++)
-            ctrls[i] = new Controller(ctrls_paths[i], settings.nvmNamespace, settings.cudaDevice, settings.queueDepth, settings.numQueues);
+        std::vector<Controller*> ctrls;
+        std::unique_ptr<page_cache_t> page_cache;
+#ifdef BAM_ENABLE_NVMF_REMOTE
+        std::unique_ptr<PageCacheRemoteService> remote_service;
+        PageCacheRemoteServiceOpts remote_opts = {};
+#endif
+        const uint32_t remote_worker_count = settings.remoteWorkerCount;
 
         uint64_t b_size = 64;
         if (settings.numThreads % 32 != 0) {
@@ -336,23 +337,63 @@ int main(int argc, char** argv) {
             throw error("dataset_bytes, scan_bytes, and cache_bytes must each cover at least one page");
         }
 
+#ifdef BAM_ENABLE_NVMF_REMOTE
+        if (settings.remoteTrid != nullptr) {
+            remote_opts = make_remote_service_opts(
+                settings, remote_worker_count, static_cast<uint32_t>(page_size));
 
-        page_cache_t h_pc(page_size,
-                          n_pages,
-                          settings.cudaDevice,
-                          ctrls[0][0],
-                          (uint64_t)64,
-                          ctrls,
-                          remote_worker_count);
+            remote_service.reset(new PageCacheRemoteService());
+            remote_service->initialize(remote_opts);
+            const auto& ns_info = remote_service->namespace_info();
+            RemotePageCacheConfig remote_cache_config = {
+                ns_info.sector_size,
+                remote_opts.worker_count,
+                remote_opts.max_outstanding
+            };
+            page_cache.reset(new page_cache_t(page_size,
+                                              n_pages,
+                                              settings.cudaDevice,
+                                              (uint64_t)64,
+                                              remote_cache_config));
+            remote_service->attach_page_cache(page_cache.get());
+        } else
+#else
+        if (settings.remoteTrid != nullptr) {
+            throw error("This benchmark binary was built without BAM_ENABLE_NVMF_REMOTE");
+        }
+#endif
+        {
+            ctrls.resize(settings.n_ctrls);
+            for (size_t i = 0; i < settings.n_ctrls; i++) {
+                ctrls[i] = new Controller(ctrls_paths[i],
+                                          settings.nvmNamespace,
+                                          settings.cudaDevice,
+                                          settings.queueDepth,
+                                          settings.numQueues);
+            }
+            page_cache.reset(new page_cache_t(page_size,
+                                              n_pages,
+                                              settings.cudaDevice,
+                                              ctrls[0][0],
+                                              (uint64_t)64,
+                                              ctrls,
+                                              remote_worker_count));
+        }
 
-        page_cache_t* d_pc = (page_cache_t*) (h_pc.d_pc_ptr);
         #define TYPE uint64_t
-        range_t<uint64_t> h_range((uint64_t)0, (uint64_t)n_elems, (uint64_t)0, n_data_pages, (uint64_t)0, (uint64_t)page_size, &h_pc, settings.cudaDevice);
-        range_t<uint64_t>* d_range = (range_t<uint64_t>*) h_range.d_range_ptr;
-
+        std::unique_ptr<range_t<uint64_t>> range(new range_t<uint64_t>(
+            (uint64_t)0,
+            (uint64_t)n_elems,
+            (uint64_t)0,
+            n_data_pages,
+            (uint64_t)0,
+            (uint64_t)page_size,
+            page_cache.get(),
+            settings.cudaDevice));
         std::vector<range_t<uint64_t>*> vr(1);
-        vr[0] = & h_range;
-        array_t<uint64_t> a(n_elems, 0, vr, settings.cudaDevice);
+        vr[0] = range.get();
+        std::unique_ptr<array_t<uint64_t>> array(
+            new array_t<uint64_t>(n_elems, 0, vr, settings.cudaDevice));
         std::cout << "Cache Workload:" << std::endl
                   << "  Access: " << (settings.random ? "random_" : "sequential_")
                   << (settings.accessType == 0 ? "read" : "write") << std::endl
@@ -366,7 +407,6 @@ int main(int argc, char** argv) {
                   << "  CUDA Warps: " << n_warps << std::endl;
         bool cooperative_bounce = false;
 #ifdef BAM_ENABLE_NVMF_REMOTE
-        std::unique_ptr<PageCacheRemoteService> remote_service;
         std::vector<uint64_t> worker_submitted_before;
         std::vector<uint64_t> worker_completed_before;
         std::vector<uint64_t> worker_submitted_after;
@@ -382,34 +422,31 @@ int main(int argc, char** argv) {
 #endif
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
-        if (settings.remoteTrid != nullptr) {
-            PageCacheRemoteServiceOpts remote_opts =
-                make_remote_service_opts(settings, remote_worker_count, static_cast<uint32_t>(page_size));
-
-            remote_service.reset(new PageCacheRemoteService());
-            remote_service->initialize(remote_opts);
-            remote_service->attach_page_cache(&h_pc);
-            cooperative_bounce = h_pc.cooperative_bounce_enabled();
-            sync_range_cache_view(&h_range, &a);
+        if (remote_service) {
+            const auto& ns_info = remote_service->namespace_info();
+            cooperative_bounce = page_cache->cooperative_bounce_enabled();
+            sync_range_cache_view(range.get(), array.get());
             remote_service->start();
 
-            const auto& ns_info = remote_service->namespace_info();
+            std::cout << "backend=remote" << std::endl
+                      << "local_controllers=0" << std::endl
+                      << "remote_trid=" << settings.remoteTrid << std::endl
+                      << "remote_nsid=" << ns_info.nsid << std::endl;
             std::cout << "remote page-cache backend enabled"
                       << " mode=" << (remote_service->gpu_direct_enabled() ? "gpu_direct" : "bounce")
                       << " workers=" << remote_opts.worker_count
+                      << " remote_queue_depth=" << remote_opts.remote_queue_depth
+                      << " remote_queue_requests=" << remote_opts.remote_queue_requests
                       << " ring_depth=" << remote_opts.ring_depth
                       << " max_outstanding=" << remote_opts.max_outstanding
+                      << " submit_batch=" << remote_opts.submit_batch
+                      << " completion_batch=" << remote_opts.completion_batch
                       << " nsid=" << ns_info.nsid
                       << " sector_size=" << ns_info.sector_size
                       << " num_sectors=" << ns_info.num_sectors
                       << std::endl;
         }
-#else
-        if (settings.remoteTrid != nullptr) {
-            throw error("This benchmark binary was built without BAM_ENABLE_NVMF_REMOTE");
-        }
 #endif
-        uint64_t gran = settings.gran; //(settings.gran == WARP) ? 32 : b_size;
         uint64_t type = settings.type;
 
         uint64_t n_elems_per_page = page_size / sizeof(uint64_t);
@@ -453,41 +490,54 @@ int main(int argc, char** argv) {
 
         for(uint64_t id=0; id<2;id++){
 
+        array->reset_stats(workload_stream);
+        cuda_err_chk(cudaStreamSynchronize(workload_stream));
+
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
             remote_service->snapshot_counts(&worker_submitted_before, &worker_completed_before);
-            remote_debug_before = h_pc.snapshot_remote_debug_counters();
+            remote_debug_before = page_cache->snapshot_remote_debug_counters();
             if (remote_debug_verbose) {
-                h_pc.snapshot_remote_queue_debug_counters(&remote_queue_issue_before,
-                                                          &remote_queue_submit_lock_before);
+                page_cache->snapshot_remote_queue_debug_counters(&remote_queue_issue_before,
+                                                                 &remote_queue_submit_lock_before);
             }
             bridge_debug_before = remote_service->snapshot_bridge_debug_counters();
         }
 #endif
 
-        h_pc.prepare_cooperative_bounce_kernel(workload_stream);
+        page_cache->prepare_cooperative_bounce_kernel(workload_stream);
         Event before(workload_stream);
                 
         if (settings.random) {
             if (cooperative_bounce) {
-                random_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(a.d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, h_pc.d_pc_ptr);
+                random_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, page_cache->d_pc_ptr);
             } else {
-                random_access_warp<TYPE, false><<<g_size, b_size, 0, workload_stream>>>(a.d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, h_pc.d_pc_ptr);
+                random_access_warp<TYPE, false><<<g_size, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, page_cache->d_pc_ptr);
             }
         }
         else {
             if (cooperative_bounce) {
-                sequential_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(a.d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size, h_pc.d_pc_ptr);
+                sequential_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size, page_cache->d_pc_ptr);
             } else {
-                sequential_access_warp<TYPE, false><<<g_size, b_size, 0, workload_stream>>>(a.d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size, h_pc.d_pc_ptr);
+                sequential_access_warp<TYPE, false><<<g_size, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size, page_cache->d_pc_ptr);
             }
         }
         if (settings.accessType == 1) {
-                h_pc.flush_cache(workload_stream);
+                page_cache->flush_cache(workload_stream);
         }
         Event after(workload_stream);
 
         cuda_err_chk(cudaDeviceSynchronize());
+
+        const RangeStats range_stats = array->snapshot_stats();
+        const double hit_ratio = range_stats.logical_accesses == 0
+            ? 0.0
+            : static_cast<double>(range_stats.hit_accesses) /
+                static_cast<double>(range_stats.logical_accesses);
+        const double miss_ratio = range_stats.logical_accesses == 0
+            ? 0.0
+            : static_cast<double>(range_stats.miss_accesses) /
+                static_cast<double>(range_stats.logical_accesses);
 
         double elapsed = after - before;
         const double elapsed_seconds = elapsed / 1000000.0;
@@ -496,7 +546,6 @@ int main(int argc, char** argv) {
             static_cast<double>(logical_page_read_ops) / elapsed_seconds;
         const double logical_bandwidth_gib_s =
             static_cast<double>(data) / elapsed_seconds / (1024ULL * 1024ULL * 1024ULL);
-        a.print_reset_stats();
         std::cout << std::dec << "Iteration: " << id << std::endl;
         std::cout << std::dec << "Elapsed Time: " << elapsed
                   << "\tPage " << (settings.accessType == 0 ? "Read" : "Write")
@@ -504,6 +553,13 @@ int main(int argc, char** argv) {
                   << "\tData Size (bytes): " << data << std::endl;
         std::cout << std::dec << "IOPS: " << logical_page_iops
                   << "\tEffective Bandwidth(GiB/s): " << logical_bandwidth_gib_s
+                  << std::endl;
+        std::cout << "logical_accesses=" << range_stats.logical_accesses
+                  << " hit_accesses=" << range_stats.hit_accesses
+                  << " miss_accesses=" << range_stats.miss_accesses
+                  << " cache_fill_reads=" << range_stats.cache_fill_reads
+                  << " cache_hit_ratio=" << hit_ratio
+                  << " cache_miss_ratio=" << miss_ratio
                   << std::endl;
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
@@ -516,10 +572,10 @@ int main(int argc, char** argv) {
             uint64_t remote_issue_delta;
 
             remote_service->snapshot_counts(&worker_submitted_after, &worker_completed_after);
-            remote_debug_after = h_pc.snapshot_remote_debug_counters();
+            remote_debug_after = page_cache->snapshot_remote_debug_counters();
             if (remote_debug_verbose) {
-                h_pc.snapshot_remote_queue_debug_counters(&remote_queue_issue_after,
-                                                          &remote_queue_submit_lock_after);
+                page_cache->snapshot_remote_queue_debug_counters(&remote_queue_issue_after,
+                                                                 &remote_queue_submit_lock_after);
             }
             bridge_debug_after = remote_service->snapshot_bridge_debug_counters();
             remote_issue_delta = remote_debug_after.issue_count - remote_debug_before.issue_count;
@@ -613,18 +669,33 @@ int main(int argc, char** argv) {
         std::cout << std::endl;
         }
 
+        cuda_err_chk(cudaDeviceSynchronize());
+
 #ifdef BAM_ENABLE_NVMF_REMOTE
+        int remote_service_error = 0;
         if (remote_service) {
             remote_service->stop();
-            if (remote_service->service_error() != 0) {
-                throw error(string("Remote page-cache bridge service failed: ") +
-                            std::to_string(remote_service->service_error()));
-            }
+            remote_service_error = remote_service->service_error();
         }
 #endif
 
-        for (size_t i = 0 ; i < settings.n_ctrls; i++)
-            delete ctrls[i];
+        array.reset();
+        range.reset();
+        page_cache.reset();
+#ifdef BAM_ENABLE_NVMF_REMOTE
+        remote_service.reset();
+#endif
+
+        for (Controller* ctrl : ctrls) {
+            delete ctrl;
+        }
+
+#ifdef BAM_ENABLE_NVMF_REMOTE
+        if (remote_service_error != 0) {
+            throw error(string("Remote page-cache bridge service failed: ") +
+                        std::to_string(remote_service_error));
+        }
+#endif
 
     }
     catch (const error& e) {
