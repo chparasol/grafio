@@ -55,6 +55,7 @@ SPDK_LIBS_NO_NVME="${SPDK_LIBS_NO_NVME//-pthread/}"
 SYS_LIBS="${SYS_LIBS//-pthread/}"
 PROJECT_CFLAGS="-I${ROOT_DIR}/include"
 LIBNVM_LDFLAGS="-L${BUILD_BAM_DIR}/lib -lnvm"
+GDR_LIBDIR="${GDR_LIBDIR:-/usr/local/lib}"
 
 HOST_LINKER_ARGS=()
 for libdir_flag in ${SPDK_LIBDIRS}; do
@@ -67,6 +68,7 @@ done
 HOST_LINKER_ARGS+=("-Wl,-rpath,${SPDK_ROOT}/build/lib")
 HOST_LINKER_ARGS+=("-Wl,-rpath,${CUDA_LIBDIR}")
 HOST_LINKER_ARGS+=("-Wl,-rpath,${BUILD_BAM_DIR}/lib")
+HOST_LINKER_ARGS+=("-Wl,-rpath,${GDR_LIBDIR}")
 
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
   ${PROJECT_CFLAGS} \
@@ -92,6 +94,12 @@ HOST_LINKER_ARGS+=("-Wl,-rpath,${BUILD_BAM_DIR}/lib")
   -c "${ROOT_DIR}/src/nvmf/descriptor_ring.c" \
   -o "${OBJDIR}/descriptor_ring.o"
 
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra \
+  ${PROJECT_CFLAGS} \
+  ${SPDK_CFLAGS} \
+  -c "${ROOT_DIR}/src/nvmf/gpu_direct_backend.c" \
+  -o "${OBJDIR}/gpu_direct_backend.o"
+
 "${NVCC}" "${NVCC_COMMON_FLAGS[@]}" \
   ${PROJECT_CFLAGS} \
   ${SPDK_CFLAGS} \
@@ -105,15 +113,18 @@ HOST_LINKER_ARGS+=("-Wl,-rpath,${BUILD_BAM_DIR}/lib")
   "${OBJDIR}/buffer_registry.o" \
   "${OBJDIR}/bridge_queue_pair.o" \
   "${OBJDIR}/descriptor_ring.o" \
+  "${OBJDIR}/gpu_direct_backend.o" \
   -pthread \
   -lpthread \
   -L"${CUDA_LIBDIR}" \
+  -L"${GDR_LIBDIR}" \
   "${HOST_LINKER_ARGS[@]}" \
   -Wl,--whole-archive "${SPDK_ROOT}/build/lib/libspdk_nvme.a" -Wl,--no-whole-archive \
   -Wl,--start-group \
   ${LIBNVM_LDFLAGS} \
   ${SPDK_LIBS_NO_NVME} \
   ${SYS_LIBS} \
+  -lgdrapi \
   -lcudart \
   -lm \
   -Wl,--end-group

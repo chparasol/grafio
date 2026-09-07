@@ -473,7 +473,9 @@ void PageCacheRemoteService::attach_page_cache(page_cache_t* page_cache)
                                                (opts_.enable_cooperative_gpu_bounce ?
                                                     PAGE_CACHE_REMOTE_F_COOPERATIVE_BOUNCE :
                                                     PAGE_CACHE_REMOTE_F_BOUNCE_COPY),
-                                           rings_->device_queue_status());
+                                           rings_->device_queue_status(),
+                                           ns_info_.nsid,
+                                           ns_info_.num_sectors);
 }
 
 void PageCacheRemoteService::initialize(const PageCacheRemoteServiceOpts& opts)

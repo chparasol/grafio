@@ -895,7 +895,10 @@ int main(int argc, char** argv) {
             RemotePageCacheConfig remote_cache_config = {
                 ns_info.sector_size,
                 remote_opts.worker_count,
-                remote_opts.max_outstanding
+                remote_opts.max_outstanding,
+                ns_info.nsid,
+                1,
+                ns_info.num_sectors
             };
             h_pc.reset(new page_cache_t(page_size,
                                         n_pages,

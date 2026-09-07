@@ -557,6 +557,10 @@ struct page_cache_d_t {
     uint64_t n_ctrls;
     bool prps;
     uint32_t io_backend;
+    uint32_t remote_namespace_id;
+    uint32_t remote_namespace_count;
+    uint32_t remote_configured_queue_pair_count;
+    uint64_t remote_namespace_num_sectors;
     uint32_t remote_buffer_id;
     uint32_t remote_queue_pair_count;
     uint32_t remote_flags;
@@ -647,6 +651,9 @@ struct RemotePageCacheConfig {
     uint32_t sector_size;
     uint32_t queue_count;
     uint32_t max_outstanding;
+    uint32_t namespace_id;
+    uint32_t namespace_count;
+    uint64_t namespace_num_sectors;
 };
 
 /* Bounce completion polling must leave progress windows for concurrent H2D. */
@@ -674,6 +681,12 @@ __forceinline__
 __device__
 bool page_cache_uses_remote_ring(const page_cache_d_t* pc) {
     return pc->io_backend == PAGE_CACHE_IO_BACKEND_REMOTE_RING;
+}
+
+__forceinline__
+__device__
+uint64_t page_cache_backing_target_count(const page_cache_d_t* pc) {
+    return page_cache_uses_remote_ring(pc) ? pc->remote_namespace_count : pc->n_ctrls;
 }
 
 __forceinline__
@@ -905,10 +918,23 @@ uint64_t page_cache_mix64(uint64_t value) {
 
 __forceinline__
 __device__
+uint32_t page_cache_select_backing_target(page_cache_d_t* pc) {
+    if (page_cache_uses_remote_ring(pc)) {
+        /* The current remote service binds every QPair to one namespace. */
+        return 0;
+    }
+
+    return (uint32_t)(pc->ctrl_counter->fetch_add(1, simt::memory_order_relaxed) %
+                      pc->n_ctrls);
+}
+
+__forceinline__
+__device__
 uint32_t page_cache_select_queue(const page_cache_d_t* pc,
                                  const uint32_t ctrl_index,
                                  const uint64_t hash_key) {
-    uint32_t n_qps = pc->d_ctrls[ctrl_index]->n_qps;
+    uint32_t n_qps = page_cache_uses_remote_ring(pc) ?
+        pc->remote_queue_pair_count : pc->d_ctrls[ctrl_index]->n_qps;
     uint64_t mixed;
 
     if (n_qps <= 1) {
@@ -2788,7 +2814,7 @@ __device__
 uint64_t get_backing_page_(const uint64_t page_start, const size_t page_offset, const uint64_t n_ctrls, const data_dist_t dist) {
     uint64_t page = page_start;
     if (dist == STRIPE) {
-        page += page_offset / n_ctrls;
+        page += page_offset / (n_ctrls == 0 ? 1 : n_ctrls);
     }
     else if (dist == REPLICATE) {
         page += page_offset;
@@ -2802,13 +2828,64 @@ uint64_t get_backing_ctrl_(const size_t page_offset, const uint64_t n_ctrls, con
     uint64_t ctrl;
 
     if (dist == STRIPE) {
-        ctrl = page_offset % n_ctrls;
+        ctrl = page_offset % (n_ctrls == 0 ? 1 : n_ctrls);
     }
     else if (dist == REPLICATE) {
         ctrl = ALL_CTRLS;
     }
     return ctrl;
 
+}
+
+__forceinline__
+__device__
+int page_cache_write_back_page(page_cache_d_t* pc,
+                               const uint64_t range_id,
+                               const uint64_t page_address,
+                               const uint64_t cache_page,
+                               const uint32_t queue_hint) {
+    const uint64_t target_count = page_cache_backing_target_count(pc);
+    const uint64_t backing_page = get_backing_page_(pc->ranges_page_starts[range_id],
+                                                     page_address,
+                                                     target_count,
+                                                     pc->ranges_dists[range_id]);
+
+    if (page_cache_uses_remote_ring(pc)) {
+        const uint32_t remote_queue = page_cache_remote_queue(pc, queue_hint);
+        return page_cache_remote_issue_and_try_finish(pc,
+                                                       remote_queue,
+                                                       BAM_NVMF_OP_WRITE,
+                                                       backing_page * pc->n_blocks_per_page,
+                                                       pc->n_blocks_per_page,
+                                                       cache_page);
+    }
+
+    uint64_t ctrl = get_backing_ctrl_(page_address,
+                                      target_count,
+                                      pc->ranges_dists[range_id]);
+    if (ctrl == ALL_CTRLS) {
+        for (ctrl = 0; ctrl < pc->n_ctrls; ++ctrl) {
+            Controller* c = pc->d_ctrls[ctrl];
+            const uint32_t queue = queue_hint % c->n_qps;
+            submit_page_write(pc,
+                              (c->d_qps) + queue,
+                              queue,
+                              backing_page * pc->n_blocks_per_page,
+                              pc->n_blocks_per_page,
+                              cache_page);
+        }
+        return 0;
+    }
+
+    Controller* c = pc->d_ctrls[ctrl];
+    const uint32_t queue = queue_hint % c->n_qps;
+    submit_page_write(pc,
+                      (c->d_qps) + queue,
+                      queue,
+                      backing_page * pc->n_blocks_per_page,
+                      pc->n_blocks_per_page,
+                      cache_page);
+    return 0;
 }
 
 __forceinline__
@@ -2829,83 +2906,29 @@ void page_cache_flush_one(page_cache_d_t* pc, const uint64_t page) {
         uint32_t expected_state = pc->ranges[previous_range][previous_address].state.load(simt::memory_order_relaxed);
 
         uint32_t d = expected_state & DIRTY;
-        uint32_t smid = get_smid();
         if (d) {
-
-            uint64_t ctrl = get_backing_ctrl_(previous_address, pc->n_ctrls, pc->ranges_dists[previous_range]);
-            //uint64_t get_backing_page(const uint64_t page_start, const size_t page_offset, const uint64_t n_ctrls, const data_dist_t dist) {
-            uint64_t index = get_backing_page_(pc->ranges_page_starts[previous_range], previous_address, pc->n_ctrls, pc->ranges_dists[previous_range]);
-            // //printf("Eviciting range_id: %llu\tpage_id: %llu\tctrl: %llx\tindex: %llu\n",
-            //        (unsigned long long) previous_range, (unsigned long long)previous_address,
-            //        (unsigned long long) ctrl, (unsigned long long) index);
-            if (ctrl == ALL_CTRLS) {
-                for (ctrl = 0; ctrl < pc->n_ctrls; ctrl++) {
-                    Controller* c = pc->d_ctrls[ctrl];
-                    uint32_t queue = smid % (c->n_qps);
-                    if (page_cache_uses_remote_ring(pc)) {
-                        int rc = page_cache_remote_issue_and_try_finish(pc,
-                                                                        queue,
-                                                                        BAM_NVMF_OP_WRITE,
-                                                                        (index*pc->n_blocks_per_page),
-                                                                        pc->n_blocks_per_page,
-                                                                        page);
-                        if (rc != 0) {
-                            page_cache_remote_fail("flush write failed",
-                                                   queue,
-                                                   BAM_NVMF_OP_WRITE,
-                                                   (index*pc->n_blocks_per_page),
-                                                   pc->n_blocks_per_page,
-                                                   page,
-                                                   rc);
-                            return;
-                        }
-                    } else {
-                        submit_page_write(pc,
-                                          (c->d_qps)+queue,
-                                          queue,
-                                          (index*pc->n_blocks_per_page),
-                                          pc->n_blocks_per_page,
-                                          page);
-                    }
-                }
+            int rc = page_cache_write_back_page(pc,
+                                                previous_range,
+                                                previous_address,
+                                                page,
+                                                get_smid());
+            if (rc != 0) {
+                const uint64_t backing_page = get_backing_page_(
+                    pc->ranges_page_starts[previous_range],
+                    previous_address,
+                    page_cache_backing_target_count(pc),
+                    pc->ranges_dists[previous_range]);
+                page_cache_remote_fail("flush write failed",
+                                       get_smid(),
+                                       BAM_NVMF_OP_WRITE,
+                                       backing_page * pc->n_blocks_per_page,
+                                       pc->n_blocks_per_page,
+                                       page,
+                                       rc);
+                return;
             }
-            else {
-
-                Controller* c = pc->d_ctrls[ctrl];
-                uint32_t queue = smid % (c->n_qps);
-
-                //index = ranges_page_starts[previous_range] + previous_address;
-
-                if (page_cache_uses_remote_ring(pc)) {
-                    int rc = page_cache_remote_issue_and_try_finish(pc,
-                                                                    queue,
-                                                                    BAM_NVMF_OP_WRITE,
-                                                                    (index*pc->n_blocks_per_page),
-                                                                    pc->n_blocks_per_page,
-                                                                    page);
-                    if (rc != 0) {
-                        page_cache_remote_fail("flush write failed",
-                                               queue,
-                                               BAM_NVMF_OP_WRITE,
-                                               (index*pc->n_blocks_per_page),
-                                               pc->n_blocks_per_page,
-                                               page,
-                                               rc);
-                        return;
-                    }
-                } else {
-                    submit_page_write(pc,
-                                      (c->d_qps)+queue,
-                                      queue,
-                                      (index*pc->n_blocks_per_page),
-                                      pc->n_blocks_per_page,
-                                      page);
-                }
-            }
-
             pc->ranges[previous_range][previous_address].state.fetch_and(~DIRTY);
-
-    }
+        }
 }
 
 static __global__
@@ -2940,6 +2963,7 @@ struct page_cache_t {
     //bool prps;
     pages_t*   h_ranges;
     uint64_t* h_ranges_page_starts;
+    uint64_t* h_ranges_page_counts;
     data_dist_t* h_ranges_dists;
     page_cache_d_t* d_pc_ptr;
 
@@ -3186,6 +3210,10 @@ struct page_cache_t {
             throw error("page_cache_t: remote-only cache cannot use the local backend");
         }
         pdt.io_backend = PAGE_CACHE_IO_BACKEND_LOCAL_NVME;
+        pdt.remote_namespace_id = 0;
+        pdt.remote_namespace_count = 0;
+        pdt.remote_configured_queue_pair_count = 0;
+        pdt.remote_namespace_num_sectors = 0;
         pdt.remote_buffer_id = 0;
         pdt.remote_queue_pair_count = 0;
         pdt.remote_flags = 0;
@@ -3237,14 +3265,70 @@ struct page_cache_t {
                                     uint32_t sector_size,
                                     uint32_t buffer_id,
                                     uint32_t flags = 0,
-                                    GpuRemoteQueueStatus* d_queue_status = nullptr) {
+                                    GpuRemoteQueueStatus* d_queue_status = nullptr,
+                                    uint32_t namespace_id = 0,
+                                    uint64_t namespace_num_sectors = 0) {
+        const uint32_t supported_flags =
+            PAGE_CACHE_REMOTE_F_BOUNCE_COPY | PAGE_CACHE_REMOTE_F_COOPERATIVE_BOUNCE;
         if (sector_size == 0) {
             throw error("page_cache_t: remote sector_size must be non-zero");
         }
         if (pdt.page_size % sector_size != 0) {
             throw error("page_cache_t: page_size must align to remote sector_size");
         }
+        if (queue_pair_count == 0 || d_request_rings == nullptr ||
+            d_completion_rings == nullptr) {
+            throw error("page_cache_t: remote request/completion rings and queues are required");
+        }
+        if (buffer_id == 0) {
+            throw error("page_cache_t: remote buffer_id must be non-zero");
+        }
+        if ((flags & ~supported_flags) != 0 ||
+            ((flags & PAGE_CACHE_REMOTE_F_BOUNCE_COPY) != 0 &&
+             (flags & PAGE_CACHE_REMOTE_F_COOPERATIVE_BOUNCE) != 0)) {
+            throw error("page_cache_t: invalid remote backend flags");
+        }
+        if ((flags & supported_flags) != 0 && d_bounce_ack_rings == nullptr) {
+            throw error("page_cache_t: bounce backend requires acknowledgement rings");
+        }
+        if (pdt.remote_configured_queue_pair_count != 0 &&
+            queue_pair_count != pdt.remote_configured_queue_pair_count) {
+            throw error("page_cache_t: attached remote queue count does not match configuration");
+        }
+        if (pdt.remote_sector_size != 0 && sector_size != pdt.remote_sector_size) {
+            throw error("page_cache_t: attached remote sector size does not match configuration");
+        }
+        if (namespace_id == 0) {
+            namespace_id = pdt.remote_namespace_id;
+        }
+        if (namespace_num_sectors == 0) {
+            namespace_num_sectors = pdt.remote_namespace_num_sectors;
+        }
+        if (namespace_id == 0 || namespace_num_sectors == 0) {
+            throw error("page_cache_t: attached remote namespace metadata is incomplete");
+        }
+        if (pdt.remote_namespace_id != 0 && namespace_id != pdt.remote_namespace_id) {
+            throw error("page_cache_t: attached remote namespace id does not match configuration");
+        }
+        if (pdt.remote_namespace_num_sectors != 0 &&
+            namespace_num_sectors != pdt.remote_namespace_num_sectors) {
+            throw error("page_cache_t: attached remote namespace capacity does not match configuration");
+        }
+        const uint64_t namespace_pages = namespace_num_sectors /
+            (pdt.page_size / sector_size);
+        for (uint64_t range_id = 0; range_id < pdt.n_ranges; ++range_id) {
+            if (h_ranges_page_starts[range_id] >
+                std::numeric_limits<uint64_t>::max() - h_ranges_page_counts[range_id] ||
+                h_ranges_page_starts[range_id] + h_ranges_page_counts[range_id] >
+                    namespace_pages) {
+                throw error("page_cache_t: existing range exceeds attached remote namespace capacity");
+            }
+        }
         pdt.io_backend = PAGE_CACHE_IO_BACKEND_REMOTE_RING;
+        pdt.remote_namespace_id = namespace_id;
+        pdt.remote_namespace_count = 1;
+        pdt.remote_configured_queue_pair_count = queue_pair_count;
+        pdt.remote_namespace_num_sectors = namespace_num_sectors;
         pdt.remote_buffer_id = buffer_id;
         pdt.remote_queue_pair_count = queue_pair_count;
         pdt.remote_flags = flags;
@@ -3341,9 +3425,36 @@ struct page_cache_t {
 
     template <typename T>
     void add_range(range_t<T>* range) {
+        if (range == nullptr) {
+            throw error("page_cache_t: range must be non-null");
+        }
+        if (range->rdt.dist != REPLICATE && range->rdt.dist != STRIPE) {
+            throw error("page_cache_t: range has an invalid data distribution");
+        }
+        if (pdt.io_backend == PAGE_CACHE_IO_BACKEND_REMOTE_RING) {
+            if (pdt.remote_namespace_count != 1 ||
+                pdt.remote_namespace_num_sectors == 0 ||
+                pdt.n_blocks_per_page == 0) {
+                throw error("page_cache_t: remote namespace geometry is invalid");
+            }
+            if (range->rdt.page_start >
+                std::numeric_limits<uint64_t>::max() - range->rdt.page_count) {
+                throw error("page_cache_t: remote range page interval overflows uint64_t");
+            }
+            const uint64_t range_end_page =
+                range->rdt.page_start + range->rdt.page_count;
+            if (range_end_page >
+                pdt.remote_namespace_num_sectors / pdt.n_blocks_per_page) {
+                throw error("page_cache_t: remote range exceeds namespace capacity");
+            }
+        }
+        if (pdt.n_ranges >= pdt.range_cap) {
+            throw error("page_cache_t: range capacity exceeded");
+        }
         range->rdt.range_id  = pdt.n_ranges++;
         h_ranges[range->rdt.range_id] = range->rdt.pages;
         h_ranges_page_starts[range->rdt.range_id] = range->rdt.page_start;
+        h_ranges_page_counts[range->rdt.range_id] = range->rdt.page_count;
         h_ranges_dists[range->rdt.range_id] = range->rdt.dist;
         cuda_err_chk(cudaMemcpy(pdt.ranges_page_starts, h_ranges_page_starts, pdt.n_ranges * sizeof(uint64_t), cudaMemcpyHostToDevice));
         cuda_err_chk(cudaMemcpy(pdt.ranges, h_ranges, pdt.n_ranges* sizeof(pages_t), cudaMemcpyHostToDevice));
@@ -3367,6 +3478,9 @@ struct page_cache_t {
                        ctrls,
                        remote_queue_capacity_hint,
                        static_cast<uint32_t>(ctrl.queue_depth),
+                       0,
+                       0,
+                       0,
                        0) {}
 
     page_cache_t(const uint64_t ps,
@@ -3382,7 +3496,10 @@ struct page_cache_t {
                        std::vector<Controller*>(),
                        remote.queue_count,
                        remote.max_outstanding,
-                       remote.sector_size) {}
+                       remote.sector_size,
+                       remote.namespace_id,
+                       remote.namespace_count,
+                       remote.namespace_num_sectors) {}
 
     page_cache_t(const uint64_t ps,
                  const uint64_t np,
@@ -3392,7 +3509,10 @@ struct page_cache_t {
                  const std::vector<Controller*>& ctrls,
                  const uint32_t remote_queue_capacity_hint,
                  const uint32_t completion_depth_hint,
-                 const uint32_t remote_sector_size) {
+                 const uint32_t remote_sector_size,
+                 const uint32_t remote_namespace_id,
+                 const uint32_t remote_namespace_count,
+                 const uint64_t remote_namespace_num_sectors) {
         pdt = {};
         const bool has_local_controller = ctrl != nullptr;
         if (ps == 0 || np == 0) {
@@ -3404,8 +3524,14 @@ struct page_cache_t {
         if (!has_local_controller &&
             (remote_queue_capacity_hint == 0 ||
              completion_depth_hint == 0 ||
-             remote_sector_size == 0)) {
+             remote_sector_size == 0 ||
+             remote_namespace_id == 0 ||
+             remote_namespace_count == 0 ||
+             remote_namespace_num_sectors == 0)) {
             throw error("page_cache_t: remote-only configuration is incomplete");
+        }
+        if (!has_local_controller && remote_namespace_count != 1) {
+            throw error("page_cache_t: the remote service currently supports exactly one namespace");
         }
         if (!has_local_controller && ps % remote_sector_size != 0) {
             throw error("page_cache_t: page_size must align to remote sector_size");
@@ -3569,6 +3695,12 @@ struct page_cache_t {
         pdt.io_backend = has_local_controller ?
             PAGE_CACHE_IO_BACKEND_LOCAL_NVME :
             PAGE_CACHE_IO_BACKEND_REMOTE_RING;
+        pdt.remote_namespace_id = has_local_controller ? 0 : remote_namespace_id;
+        pdt.remote_namespace_count = has_local_controller ? 0 : remote_namespace_count;
+        pdt.remote_configured_queue_pair_count = has_local_controller ?
+            0 : remote_queue_capacity_hint;
+        pdt.remote_namespace_num_sectors = has_local_controller ?
+            0 : remote_namespace_num_sectors;
         pdt.remote_buffer_id = 0;
         pdt.remote_queue_pair_count = 0;
         pdt.remote_flags = 0;
@@ -3628,6 +3760,8 @@ struct page_cache_t {
 
         h_ranges_page_starts = new uint64_t[max_range];
         std::memset(h_ranges_page_starts, 0, max_range * sizeof(uint64_t));
+        h_ranges_page_counts = new uint64_t[max_range];
+        std::memset(h_ranges_page_counts, 0, max_range * sizeof(uint64_t));
 
         //pages_translation_buf = createBuffer(np * sizeof(uint32_t), cudaDevice);
         //pdt.page_translation = (uint32_t*)page_translation_buf.get();
@@ -3764,9 +3898,10 @@ struct page_cache_t {
     }
 
     ~page_cache_t() {
-        delete h_ranges;
-        delete h_ranges_page_starts;
-        delete h_ranges_dists;
+        delete[] h_ranges;
+        delete[] h_ranges_page_starts;
+        delete[] h_ranges_page_counts;
+        delete[] h_ranges_dists;
     }
 
 
@@ -3934,7 +4069,10 @@ template <typename T>
 __forceinline__
 __device__
 uint64_t range_d_t<T>::get_backing_page(const size_t page_offset) const {
-    return get_backing_page_(page_start, page_offset, cache.n_ctrls, dist);
+    return get_backing_page_(page_start,
+                             page_offset,
+                             page_cache_backing_target_count(&cache),
+                             dist);
 }
 
 
@@ -3944,7 +4082,9 @@ template <typename T>
 __forceinline__
 __device__
 uint64_t range_d_t<T>::get_backing_ctrl(const size_t page_offset) const {
-    return get_backing_ctrl_(page_offset, cache.n_ctrls, dist);
+    return get_backing_ctrl_(page_offset,
+                             page_cache_backing_target_count(&cache),
+                             dist);
 }
 
 template <typename T>
@@ -4045,27 +4185,19 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
                     //uint32_t ctrl = (tid/32) % (cache.n_ctrls);
                     //uint32_t ctrl = sm_id % (cache.n_ctrls);
                     //uint32_t ctrl = cache.ctrl_counter->fetch_add(1, simt::memory_order_relaxed) % (cache.n_ctrls);
-                    uint64_t ctrl = get_backing_ctrl(index);
-                    if (ctrl == ALL_CTRLS)
-                        ctrl = cache.ctrl_counter->fetch_add(1, simt::memory_order_relaxed) % (cache.n_ctrls);
-                    //ctrl = ctrl_;
                     uint64_t b_page = get_backing_page(index);
-                    Controller* c = cache.d_ctrls[ctrl];
-                    c->access_counter.fetch_add(1, simt::memory_order_relaxed);
-                    //uint32_t queue = (tid/32) % (c->n_qps);
-                    //uint32_t queue = c->queue_counter.fetch_add(1, simt::memory_order_relaxed) % (c->n_qps);
-                    //uint32_t queue = ((sm_id * 64) + warp_id()) % (c->n_qps);
                     read_io_cnt.fetch_add(1, simt::memory_order_relaxed);
                     if (page_cache_uses_remote_ring(&cache)) {
+                        uint32_t remote_queue = page_cache_remote_queue(&cache, queue);
                         int rc = page_cache_remote_issue_and_try_finish(&cache,
-                                                                        queue,
+                                                                        remote_queue,
                                                                         BAM_NVMF_OP_READ,
                                                                         ((b_page) * cache.n_blocks_per_page),
                                                                         cache.n_blocks_per_page,
                                                                         page_trans);
                         if (rc != 0) {
                             page_cache_remote_fail("owner miss read failed",
-                                                   queue,
+                                                   remote_queue,
                                                    BAM_NVMF_OP_READ,
                                                    ((b_page) * cache.n_blocks_per_page),
                                                    cache.n_blocks_per_page,
@@ -4074,6 +4206,12 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
                             return 0;
                         }
                     } else {
+                        uint64_t ctrl = get_backing_ctrl(index);
+                        if (ctrl == ALL_CTRLS) {
+                            ctrl = page_cache_select_backing_target(&cache);
+                        }
+                        Controller* c = cache.d_ctrls[ctrl];
+                        c->access_counter.fetch_add(1, simt::memory_order_relaxed);
                         submit_page_read(&cache,
                                          (c->d_qps)+queue,
                                          queue,
@@ -4203,7 +4341,7 @@ struct array_d_t {
             uint32_t leader = 0;
             if (lane == leader) {
                 page_cache_d_t* pc = &(r_->cache);
-                ctrl = pc->ctrl_counter->fetch_add(1, simt::memory_order_relaxed) % (pc->n_ctrls);
+                ctrl = page_cache_select_backing_target(pc);
                 queue = page_cache_select_queue(pc, ctrl, gaddr);
             }
             ctrl = __shfl_sync(mask, ctrl, leader);
@@ -4598,7 +4736,7 @@ struct array_d_t {
             uint32_t leader = __ffs(mask) - 1;
             if (lane == leader) {
                 page_cache_d_t* pc = &(r_->cache);
-                ctrl = pc->ctrl_counter->fetch_add(1, simt::memory_order_relaxed) % (pc->n_ctrls);
+                ctrl = page_cache_select_backing_target(pc);
                 queue = page_cache_select_queue(pc, ctrl, gaddr);
             }
             ctrl = __shfl_sync(mask, ctrl, leader);
@@ -4815,75 +4953,25 @@ uint32_t page_cache_d_t::find_slot(uint64_t address, uint64_t range_id, const ui
                         //while ((new_expected_state & CNT_MASK ) != 0) new_expected_state = this->ranges[previous_range][previous_address].state.load(simt::memory_order_acquire);
                         if (((new_expected_state & CNT_MASK ) == 0) ) {
                             if ((new_expected_state & DIRTY)) {
-                                uint64_t ctrl = get_backing_ctrl_(previous_address, n_ctrls, ranges_dists[previous_range]);
-                                //uint64_t get_backing_page(const uint64_t page_start, const size_t page_offset, const uint64_t n_ctrls, const data_dist_t dist) {
-                                uint64_t index = get_backing_page_(ranges_page_starts[previous_range], previous_address, n_ctrls, ranges_dists[previous_range]);
-                                // //printf("Eviciting range_id: %llu\tpage_id: %llu\tctrl: %llx\tindex: %llu\n",
-                                //        (unsigned long long) previous_range, (unsigned long long)previous_address,
-                                //        (unsigned long long) ctrl, (unsigned long long) index);
-                                if (ctrl == ALL_CTRLS) {
-                                    for (ctrl = 0; ctrl < n_ctrls; ctrl++) {
-                                        Controller* c = this->d_ctrls[ctrl];
-                                        uint32_t queue = queue_ % (c->n_qps);
-                                        if (page_cache_uses_remote_ring(this)) {
-                                            int rc = page_cache_remote_issue_and_try_finish(this,
-                                                                                            queue,
-                                                                                            BAM_NVMF_OP_WRITE,
-                                                                                            (index*this->n_blocks_per_page),
-                                                                                            this->n_blocks_per_page,
-                                                                                            page);
-                                            if (rc != 0) {
-                                                page_cache_remote_fail("evict write failed",
-                                                                       queue,
-                                                                       BAM_NVMF_OP_WRITE,
-                                                                       (index*this->n_blocks_per_page),
-                                                                       this->n_blocks_per_page,
-                                                                       page,
-                                                                       rc);
-                                                return 0;
-                                            }
-                                        } else {
-                                            submit_page_write(this,
-                                                              (c->d_qps)+queue,
-                                                              queue,
-                                                              (index*this->n_blocks_per_page),
-                                                              this->n_blocks_per_page,
-                                                              page);
-                                        }
-                                    }
-                                }
-                                else {
-
-                                    Controller* c = this->d_ctrls[ctrl];
-                                    uint32_t queue = queue_ % (c->n_qps);
-
-                                    //index = ranges_page_starts[previous_range] + previous_address;
-
-                                    if (page_cache_uses_remote_ring(this)) {
-                                        int rc = page_cache_remote_issue_and_try_finish(this,
-                                                                                        queue,
-                                                                                        BAM_NVMF_OP_WRITE,
-                                                                                        (index*this->n_blocks_per_page),
-                                                                                        this->n_blocks_per_page,
-                                                                                        page);
-                                        if (rc != 0) {
-                                            page_cache_remote_fail("evict write failed",
-                                                                   queue,
-                                                                   BAM_NVMF_OP_WRITE,
-                                                                   (index*this->n_blocks_per_page),
-                                                                   this->n_blocks_per_page,
-                                                                   page,
-                                                                   rc);
-                                            return 0;
-                                        }
-                                    } else {
-                                        submit_page_write(this,
-                                                          (c->d_qps)+queue,
-                                                          queue,
-                                                          (index*this->n_blocks_per_page),
-                                                          this->n_blocks_per_page,
-                                                          page);
-                                    }
+                                int rc = page_cache_write_back_page(this,
+                                                                    previous_range,
+                                                                    previous_address,
+                                                                    page,
+                                                                    queue_);
+                                if (rc != 0) {
+                                    const uint64_t backing_page = get_backing_page_(
+                                        ranges_page_starts[previous_range],
+                                        previous_address,
+                                        page_cache_backing_target_count(this),
+                                        ranges_dists[previous_range]);
+                                    page_cache_remote_fail("evict write failed",
+                                                           queue_,
+                                                           BAM_NVMF_OP_WRITE,
+                                                           backing_page * this->n_blocks_per_page,
+                                                           this->n_blocks_per_page,
+                                                           page,
+                                                           rc);
+                                    return 0;
                                 }
                             }
 
