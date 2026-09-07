@@ -189,7 +189,7 @@ void random_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigned lo
             }
 
         }
-        *sum = v;
+        atomicAdd(sum, static_cast<unsigned long long>(v));
     }
 
     if (CooperativeBounce) {
@@ -250,7 +250,7 @@ void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigne
             }
 
         }
-        *sum = v;
+        atomicAdd(sum, static_cast<unsigned long long>(v));
     }
 
     if (CooperativeBounce) {
@@ -261,6 +261,229 @@ void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigne
         }
     }
 
+}
+
+static constexpr uint32_t kMaxAsyncPageCacheWindow = 32;
+
+struct AsyncPageCacheStats {
+    unsigned long long submitted;
+    unsigned long long eviction_writebacks;
+    unsigned long long suspended;
+    unsigned long long resumed;
+    unsigned long long retries;
+    unsigned long long duplicate_miss_joined;
+    unsigned long long ready_while_pending;
+    unsigned long long errors;
+    unsigned int max_pending_per_warp;
+};
+
+struct AsyncPageCacheTask {
+    PageCacheReadToken token;
+    uint64_t request_id;
+    uint64_t logical_page;
+    uint8_t active;
+    uint8_t ready;
+    uint8_t suspended;
+    uint8_t submission_counted;
+    uint8_t eviction_counted;
+    uint8_t follower_counted;
+};
+
+/*
+ * Each warp owns a small continuation window.  A task that misses retains a
+ * PageCacheReadToken in shared memory; the warp then advances other tasks and
+ * resumes the suspended task only after the page-cache API reports READY.
+ * Write tasks dirty the page only after every lane has published its stores.
+ */
+template<typename T>
+__global__ __launch_bounds__(64, 16)
+void async_page_cache_access_warp(array_d_t<T>* dr,
+                                uint64_t total_page_reads,
+                                unsigned long long* sum,
+                                const uint64_t* assignment,
+                                uint64_t n_warps,
+                                uint64_t n_data_pages,
+                                size_t page_size,
+                                uint64_t stride,
+                                uint32_t random_access,
+                                uint32_t access_type,
+                                uint32_t window,
+                                AsyncPageCacheStats* stats) {
+    constexpr uint32_t kWarpsPerBlock = 2;
+    __shared__ AsyncPageCacheTask
+        tasks[kWarpsPerBlock][kMaxAsyncPageCacheWindow];
+    __shared__ uint64_t next_request[kWarpsPerBlock];
+    __shared__ int selected_task[kWarpsPerBlock];
+    __shared__ int keep_running[kWarpsPerBlock];
+
+    const uint32_t local_warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t physical_warp =
+        (uint64_t)blockIdx.x * kWarpsPerBlock + local_warp;
+    const uint64_t nep = 1 + (n_warps - 1) / stride;
+    const uint64_t warp_id = random_access != 0 ?
+        (physical_warp / nep) + ((physical_warp % nep) * stride) :
+        physical_warp;
+    const uint64_t elements_per_page = page_size / sizeof(T);
+    range_d_t<T>* range = &dr->d_ranges[0];
+    T local_sum = 0;
+
+    if (warp_id >= n_warps) {
+        return;
+    }
+
+    if (lane == 0) {
+        next_request[local_warp] = warp_id;
+        selected_task[local_warp] = -1;
+        keep_running[local_warp] = 1;
+        for (uint32_t slot = 0; slot < window; ++slot) {
+            tasks[local_warp][slot] = {};
+        }
+    }
+    __syncwarp();
+
+    while (keep_running[local_warp] != 0) {
+        if (lane == 0) {
+            int selected = -1;
+            uint32_t pending = 0;
+            bool any_active = false;
+
+            for (uint32_t slot = 0; slot < window; ++slot) {
+                AsyncPageCacheTask* task = &tasks[local_warp][slot];
+
+                if (!task->active &&
+                    next_request[local_warp] < total_page_reads) {
+                    task->request_id = next_request[local_warp];
+                    next_request[local_warp] += n_warps;
+                    task->logical_page = random_access != 0 ?
+                        assignment[task->request_id] :
+                        task->request_id % n_data_pages;
+                    task->active = 1;
+                    task->ready = 0;
+                    task->suspended = 0;
+                    task->submission_counted = 0;
+                    task->eviction_counted = 0;
+                    task->follower_counted = 0;
+                    task->token = {};
+                }
+
+                if (!task->active) {
+                    continue;
+                }
+                any_active = true;
+
+                if (!task->ready) {
+                    uint32_t cache_slot = 0;
+                    PageCacheReadStatus status;
+
+                    if (task->token.pin_held) {
+                        status = range->poll_page_read_async(
+                            &task->token, 8, &cache_slot);
+                    } else {
+                        status = range->try_acquire_page_async(
+                            task->logical_page,
+                            (uint32_t)(warp_id + slot),
+                            (uint32_t)elements_per_page,
+                            (uint32_t)(elements_per_page < 32 ?
+                                elements_per_page : 32),
+                            access_type != 0,
+                            &task->token,
+                            &cache_slot);
+                    }
+
+                    if (!task->eviction_counted &&
+                        task->token.phase ==
+                            PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT) {
+                        atomicAdd(&stats->eviction_writebacks, 1ULL);
+                        task->eviction_counted = 1;
+                    }
+
+                    if (!task->submission_counted &&
+                        task->token.phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
+                        atomicAdd(&stats->submitted, 1ULL);
+                        task->submission_counted = 1;
+                    }
+                    if (!task->follower_counted &&
+                        task->token.phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
+                        atomicAdd(&stats->duplicate_miss_joined, 1ULL);
+                        task->follower_counted = 1;
+                    }
+
+                    if (status == PAGE_CACHE_READ_READY) {
+                        task->ready = 1;
+                        if (task->suspended) {
+                            atomicAdd(&stats->resumed, 1ULL);
+                        }
+                    } else if (status == PAGE_CACHE_READ_PENDING ||
+                               status == PAGE_CACHE_READ_RETRY) {
+                        if (!task->suspended) {
+                            task->suspended = 1;
+                            atomicAdd(&stats->suspended, 1ULL);
+                        }
+                        if (status == PAGE_CACHE_READ_RETRY) {
+                            atomicAdd(&stats->retries, 1ULL);
+                        }
+                        pending++;
+                    } else {
+                        atomicAdd(&stats->errors, 1ULL);
+                        page_cache_remote_fail(
+                            "asynchronous page-cache access failed",
+                            task->token.request.remote_queue,
+                            task->token.request.opcode,
+                            range->get_backing_page(task->logical_page) *
+                                range->cache.n_blocks_per_page,
+                            range->cache.n_blocks_per_page,
+                            task->token.cache_slot,
+                            task->token.error != 0 ? task->token.error : -EIO);
+                    }
+
+                }
+
+                if (task->ready && selected < 0) {
+                    selected = (int)slot;
+                }
+            }
+
+            atomicMax(&stats->max_pending_per_warp, pending);
+            if (selected >= 0 && pending != 0) {
+                atomicAdd(&stats->ready_while_pending, 1ULL);
+            }
+            selected_task[local_warp] = selected;
+            keep_running[local_warp] =
+                selected >= 0 || any_active ||
+                next_request[local_warp] < total_page_reads;
+        }
+        __syncwarp();
+
+        const int selected = selected_task[local_warp];
+        if (selected >= 0) {
+            AsyncPageCacheTask* task = &tasks[local_warp][selected];
+            T* page_data = reinterpret_cast<T*>(
+                range->get_cache_page_addr(task->token.cache_slot));
+            for (uint64_t element = lane;
+                 element < elements_per_page;
+                 element += 32) {
+                if (access_type == 0) {
+                    local_sum += page_data[element];
+                } else {
+                    const T write_value = static_cast<T>(
+                        task->logical_page * elements_per_page + element);
+                    page_data[element] = write_value;
+                    local_sum += write_value;
+                }
+            }
+            __syncwarp();
+            if (lane == 0) {
+                range->release_page_async(&task->token);
+                *task = {};
+            }
+        } else if (keep_running[local_warp] != 0) {
+            __nanosleep(64);
+        }
+        __syncwarp();
+    }
+
+    atomicAdd(sum, static_cast<unsigned long long>(local_sum));
 }
 
 
@@ -336,6 +559,12 @@ int main(int argc, char** argv) {
         if (n_pages == 0 || n_data_pages == 0 || logical_page_read_ops == 0) {
             throw error("dataset_bytes, scan_bytes, and cache_bytes must each cover at least one page");
         }
+        if (settings.asyncPageCacheWindow > kMaxAsyncPageCacheWindow) {
+            throw error("async_page_cache_window must be between 0 and 32");
+        }
+        if (settings.asyncPageCacheWindow != 0 && settings.remoteTrid == nullptr) {
+            throw error("asynchronous page-cache mode requires the remote-ring backend");
+        }
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (settings.remoteTrid != nullptr) {
@@ -406,8 +635,10 @@ int main(int argc, char** argv) {
                   << "  Page Size (bytes): " << page_size << std::endl
                   << "  Dataset Pages: " << n_data_pages << std::endl
                   << "  Cache Pages: " << n_pages << std::endl
-                  << "  Page Read Ops per Iteration: " << logical_page_read_ops << std::endl
-                  << "  CUDA Warps: " << n_warps << std::endl;
+                  << "  Page Access Ops per Iteration: " << logical_page_read_ops << std::endl
+                  << "  CUDA Warps: " << n_warps << std::endl
+                  << "  Async Page-Cache Window: "
+                  << settings.asyncPageCacheWindow << std::endl;
         bool cooperative_bounce = false;
 #ifdef BAM_ENABLE_NVMF_REMOTE
         std::vector<uint64_t> worker_submitted_before;
@@ -430,6 +661,11 @@ int main(int argc, char** argv) {
             cooperative_bounce = page_cache->cooperative_bounce_enabled();
             sync_range_cache_view(range.get(), array.get());
             remote_service->start();
+
+            if (settings.asyncPageCacheWindow != 0 &&
+                !remote_service->gpu_direct_enabled()) {
+                throw error("asynchronous page-cache mode currently requires BAM_REMOTE_GPU_DIRECT=1");
+            }
 
             std::cout << "backend=remote" << std::endl
                       << "local_controllers=0" << std::endl
@@ -463,6 +699,11 @@ int main(int argc, char** argv) {
         unsigned long long* d_req_count;
         cuda_err_chk(cudaMalloc(&d_req_count, sizeof(unsigned long long)));
         cuda_err_chk(cudaMemset(d_req_count, 0, sizeof(unsigned long long)));
+        AsyncPageCacheStats* d_async_stats = nullptr;
+        if (settings.asyncPageCacheWindow != 0) {
+            cuda_err_chk(cudaMalloc(&d_async_stats, sizeof(AsyncPageCacheStats)));
+            cuda_err_chk(cudaMemset(d_async_stats, 0, sizeof(AsyncPageCacheStats)));
+        }
         uint64_t* d_assignment = nullptr;
         if (settings.random) {
             if (n_data_pages == 0) {
@@ -494,6 +735,16 @@ int main(int argc, char** argv) {
         for(uint64_t id=0; id<2;id++){
 
         array->reset_stats(workload_stream);
+        cuda_err_chk(cudaMemsetAsync(d_req_count,
+                                    0,
+                                    sizeof(*d_req_count),
+                                    workload_stream));
+        if (d_async_stats != nullptr) {
+            cuda_err_chk(cudaMemsetAsync(d_async_stats,
+                                        0,
+                                        sizeof(*d_async_stats),
+                                        workload_stream));
+        }
         cuda_err_chk(cudaStreamSynchronize(workload_stream));
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
@@ -511,7 +762,21 @@ int main(int argc, char** argv) {
         page_cache->prepare_cooperative_bounce_kernel(workload_stream);
         Event before(workload_stream);
                 
-        if (settings.random) {
+        if (settings.asyncPageCacheWindow != 0) {
+            async_page_cache_access_warp<TYPE><<<g_size, b_size, 0, workload_stream>>>(
+                array->d_array_ptr,
+                logical_page_read_ops,
+                d_req_count,
+                d_assignment,
+                n_warps,
+                n_data_pages,
+                page_size,
+                settings.stride,
+                settings.random,
+                settings.accessType,
+                settings.asyncPageCacheWindow,
+                d_async_stats);
+        } else if (settings.random) {
             if (cooperative_bounce) {
                 random_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, page_cache->d_pc_ptr);
             } else {
@@ -531,6 +796,19 @@ int main(int argc, char** argv) {
         Event after(workload_stream);
 
         cuda_err_chk(cudaDeviceSynchronize());
+
+        unsigned long long checksum = 0;
+        AsyncPageCacheStats async_stats = {};
+        cuda_err_chk(cudaMemcpy(&checksum,
+                                d_req_count,
+                                sizeof(checksum),
+                                cudaMemcpyDeviceToHost));
+        if (d_async_stats != nullptr) {
+            cuda_err_chk(cudaMemcpy(&async_stats,
+                                    d_async_stats,
+                                    sizeof(async_stats),
+                                    cudaMemcpyDeviceToHost));
+        }
 
         const RangeStats range_stats = array->snapshot_stats();
         const double hit_ratio = range_stats.logical_accesses == 0
@@ -564,6 +842,23 @@ int main(int argc, char** argv) {
                   << " cache_hit_ratio=" << hit_ratio
                   << " cache_miss_ratio=" << miss_ratio
                   << std::endl;
+        std::cout << "checksum=" << checksum << std::endl;
+        if (d_async_stats != nullptr) {
+            std::cout << "async_page_cache submitted=" << async_stats.submitted
+                      << " eviction_writebacks="
+                      << async_stats.eviction_writebacks
+                      << " suspended=" << async_stats.suspended
+                      << " resumed=" << async_stats.resumed
+                      << " retries=" << async_stats.retries
+                      << " duplicate_miss_joined="
+                      << async_stats.duplicate_miss_joined
+                      << " ready_while_pending="
+                      << async_stats.ready_while_pending
+                      << " max_pending_per_warp="
+                      << async_stats.max_pending_per_warp
+                      << " errors=" << async_stats.errors
+                      << std::endl;
+        }
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
@@ -673,6 +968,14 @@ int main(int argc, char** argv) {
         }
 
         cuda_err_chk(cudaDeviceSynchronize());
+
+        if (d_assignment != nullptr) {
+            cuda_err_chk(cudaFree(d_assignment));
+        }
+        if (d_async_stats != nullptr) {
+            cuda_err_chk(cudaFree(d_async_stats));
+        }
+        cuda_err_chk(cudaFree(d_req_count));
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
         int remote_service_error = 0;

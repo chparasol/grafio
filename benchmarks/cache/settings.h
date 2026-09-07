@@ -67,6 +67,7 @@ struct Settings
     uint32_t        remoteRingDepth;
     uint32_t        remoteSubmitBatch;
     uint32_t        remoteCompletionBatch;
+    uint32_t        asyncPageCacheWindow;
     int32_t         spdkShmId;
     uint32_t        spdkMemSizeMb;
     bool            spdkHugepageSingleSegments;
@@ -399,6 +400,7 @@ void Settings::parseArguments(int argc, char** argv)
         OPT_REMOTE_RING_DEPTH,
         OPT_REMOTE_SUBMIT_BATCH,
         OPT_REMOTE_COMPLETION_BATCH,
+        OPT_ASYNC_PAGE_CACHE_WINDOW,
     };
     OptionMap parsers = {
 #ifdef __DIS_CLUSTER__
@@ -434,6 +436,7 @@ void Settings::parseArguments(int argc, char** argv)
         {OPT_REMOTE_RING_DEPTH, OptionPtr(new Option<uint32_t>(remoteRingDepth, "count", "remote_ring_depth", "GPU/CPU request and completion ring depth", "1024"))},
         {OPT_REMOTE_SUBMIT_BATCH, OptionPtr(new Option<uint32_t>(remoteSubmitBatch, "count", "remote_submit_batch", "maximum requests submitted per remote worker service pass", "32"))},
         {OPT_REMOTE_COMPLETION_BATCH, OptionPtr(new Option<uint32_t>(remoteCompletionBatch, "count", "remote_completion_batch", "maximum completions polled per remote worker service pass", "32"))},
+        {OPT_ASYNC_PAGE_CACHE_WINDOW, OptionPtr(new Option<uint32_t>(asyncPageCacheWindow, "count", "async_page_cache_window", "per-warp suspended page-access task window; supports read and write; 0 selects the blocking cache path", "0"))},
         {'I', OptionPtr(new Option<int32_t>(spdkShmId, "identifier", "spdk_shm_id", "SPDK shared memory id", "-1"))},
         {'M', OptionPtr(new Option<uint32_t>(spdkMemSizeMb, "count", "spdk_mem_mb", "SPDK memory size in MB", "0"))},
         {'U', OptionPtr(new Option<bool>(spdkHugepageSingleSegments, "bool", "spdk_single_seg", "SPDK hugepage single segments", "false"))},
@@ -547,6 +550,7 @@ Settings::Settings()
     remoteRingDepth = 1024;
     remoteSubmitBatch = 32;
     remoteCompletionBatch = 32;
+    asyncPageCacheWindow = 0;
     spdkShmId = -1;
     spdkMemSizeMb = 0;
     spdkHugepageSingleSegments = false;

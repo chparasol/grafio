@@ -7,6 +7,8 @@ TRID="${TRID:-}"
 GPU="${GPU:-0}"
 # Default to the current conservative baseline.
 WORKERS="${WORKERS:-8}"
+ASYNC_PAGE_CACHE_WINDOW="${ASYNC_PAGE_CACHE_WINDOW:-0}"
+ACCESS_TYPE="${ACCESS_TYPE:-0}"
 
 if [[ -z "${TRID}" ]]; then
   echo "TRID is not set."
@@ -31,7 +33,10 @@ fi
   -b 64 \
   -d 64 \
   -q "${WORKERS}" \
+  --remote_workers "${WORKERS}" \
   -r 1 \
+  --access_type "${ACCESS_TYPE}" \
   -T 0 \
+  --async_page_cache_window "${ASYNC_PAGE_CACHE_WINDOW}" \
   -R "${TRID}" \
   -N 1
