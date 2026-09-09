@@ -58,6 +58,22 @@ struct Settings
     size_t src;
     uint64_t maxPageCacheSize;
     uint64_t ssdtype;
+    const char*     remoteTrid;
+    uint32_t        remoteNsid;
+    uint32_t        remoteWorkerCount;
+    uint32_t        remoteQueueDepth;
+    uint32_t        remoteQueueRequests;
+    uint32_t        remoteMaxOutstanding;
+    uint32_t        remoteRingDepth;
+    uint32_t        remoteSubmitBatch;
+    uint32_t        remoteCompletionBatch;
+    uint32_t        executionMode;
+    uint32_t        asyncPageCacheWindow;
+    uint32_t        frontierWorkerWarps;
+    int32_t         spdkShmId;
+    uint32_t        spdkMemSizeMb;
+    bool            spdkHugepageSingleSegments;
+    bool            verify;
     Settings();
     void parseArguments(int argc, char** argv);
 
@@ -138,6 +154,21 @@ void Option<uint32_t>::parseArgument(const char* optstr, const char* optarg)
     {
         throwError(optstr, optarg);
     }
+}
+
+template <>
+void Option<int32_t>::parseArgument(const char* optstr, const char* optarg)
+{
+    char* endptr = nullptr;
+    long parsed = std::strtol(optarg, &endptr, 0);
+
+    if (endptr == nullptr || *endptr != '\0' ||
+        parsed < std::numeric_limits<int32_t>::min() ||
+        parsed > std::numeric_limits<int32_t>::max())
+    {
+        throwError(optstr, optarg);
+    }
+    value = static_cast<int32_t>(parsed);
 }
 
 
@@ -366,10 +397,21 @@ static void verifyNumberOfThreads(size_t numThreads)
 
 void Settings::parseArguments(int argc, char** argv)
 {
+    enum : int {
+        OPT_REMOTE_MAX_OUTSTANDING = 1000,
+        OPT_REMOTE_RING_DEPTH,
+        OPT_REMOTE_SUBMIT_BATCH,
+        OPT_REMOTE_COMPLETION_BATCH,
+        OPT_EXECUTION_MODE,
+        OPT_ASYNC_PAGE_CACHE_WINDOW,
+        OPT_FRONTIER_WORKER_WARPS,
+        OPT_SPDK_MEM_MB,
+        OPT_VERIFY,
+    };
     OptionMap parsers = {
         {'f', OptionPtr(new Option<const char*>(input, "path", "input", "File path where the vertex file is. Provide .bel path."))},
         {'l', OptionPtr(new Range(ofileoffset, 0, (uint64_t)std::numeric_limits<uint64_t>::max, "loffset", "Offset where the input file contents need to be stored in NVMe SSD", "0"))},
-        {'v', OptionPtr(new Range(type, 0, 30, "impl_type", "COALESCE = 1, COALESCE_CHUNK = 2, COALESCE_PC = 4, COALESCE_CHUNK_PC = 5", "1"))},
+        {'v', OptionPtr(new Range(type, 0, 30, "impl_type", "1=COALESCE, 7=FRONTIER_COALESCE, 14=legacy FRONTIER_COALESCE_PTR_PC, 28=FRONTIER_WINDOW_PC", "1"))},
         {'m', OptionPtr(new Range(memalloc, 0, 6, "memalloc", "GPUMEM = 0, UVM_READONLY = 1, UVM_DIRECT = 2, BAFS_DIRECT = 6", "2"))},
         {'r', OptionPtr(new Range(repeat, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "repeat", "number of random source iteration to run", "32"))},
         {'s', OptionPtr(new Range(src, 0, (uint64_t)std::numeric_limits<uint64_t>::max, "src", "start node of the graph", "0"))},
@@ -390,6 +432,22 @@ void Settings::parseArguments(int argc, char** argv)
         {'T', OptionPtr(new Option<uint64_t>(tsize, "number", "TileSize", "CLAware tile size", "4096"))},
 //        {'e', OptionPtr(new Range(numElems, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "num_elems", "number of 64-bit elements in backing array", "2147483648"))},
         {'S', OptionPtr(new Range(ssdtype, 0, 2, "ssd", "type of SSD to use 0->Samsung, 1->Intel", "0"))},
+        {'R', OptionPtr(new Option<const char*>(remoteTrid, "trid", "remote_trid", "NVMe-oF transport id string"))},
+        {'N', OptionPtr(new Option<uint32_t>(remoteNsid, "identifier", "remote_nsid", "remote namespace id", "0"))},
+        {'W', OptionPtr(new Option<uint32_t>(remoteWorkerCount, "count", "remote_workers", "number of remote SPDK workers/qpairs", "4"))},
+        {'D', OptionPtr(new Option<uint32_t>(remoteQueueDepth, "count", "remote_queue_depth", "SPDK NVMe-oF I/O QPair queue depth", "256"))},
+        {'X', OptionPtr(new Option<uint32_t>(remoteQueueRequests, "count", "remote_queue_requests", "SPDK request objects per remote QPair", "512"))},
+        {OPT_REMOTE_MAX_OUTSTANDING, OptionPtr(new Option<uint32_t>(remoteMaxOutstanding, "count", "remote_max_outstanding", "maximum outstanding bridge requests per worker", "32"))},
+        {OPT_REMOTE_RING_DEPTH, OptionPtr(new Option<uint32_t>(remoteRingDepth, "count", "remote_ring_depth", "GPU/CPU request and completion ring depth", "1024"))},
+        {OPT_REMOTE_SUBMIT_BATCH, OptionPtr(new Option<uint32_t>(remoteSubmitBatch, "count", "remote_submit_batch", "maximum submissions per worker service pass", "32"))},
+        {OPT_REMOTE_COMPLETION_BATCH, OptionPtr(new Option<uint32_t>(remoteCompletionBatch, "count", "remote_completion_batch", "maximum completions per worker service pass", "32"))},
+        {OPT_EXECUTION_MODE, OptionPtr(new Option<uint32_t>(executionMode, "choice", "execution_mode", "0=legacy bam_ptr baseline, 1=sync page-level window, 2=async page-level window", "0"))},
+        {OPT_ASYNC_PAGE_CACHE_WINDOW, OptionPtr(new Option<uint32_t>(asyncPageCacheWindow, "count", "async_page_cache_window", "async per-warp frontier task window (2-32); sync always uses 1", "8"))},
+        {OPT_FRONTIER_WORKER_WARPS, OptionPtr(new Option<uint32_t>(frontierWorkerWarps, "count", "frontier_worker_warps", "fixed worker-warp budget shared by sync and async window modes", "4096"))},
+        {'I', OptionPtr(new Option<int32_t>(spdkShmId, "identifier", "spdk_shm_id", "SPDK shared memory id", "-1"))},
+        {OPT_SPDK_MEM_MB, OptionPtr(new Option<uint32_t>(spdkMemSizeMb, "count", "spdk_mem_mb", "SPDK memory size in MB", "0"))},
+        {'U', OptionPtr(new Option<bool>(spdkHugepageSingleSegments, "bool", "spdk_single_seg", "SPDK hugepage single segments", "false"))},
+        {OPT_VERIFY, OptionPtr(new Option<bool>(verify, "bool", "verify", "compare GPU labels with a CPU BFS", "false"))},
     };
 
     string optionString;
@@ -493,6 +551,22 @@ Settings::Settings()
     tsize = 0; 
     maxPageCacheSize = 8589934592;
     ssdtype = 0;
+    remoteTrid = nullptr;
+    remoteNsid = 0;
+    remoteWorkerCount = 4;
+    remoteQueueDepth = 256;
+    remoteQueueRequests = 512;
+    remoteMaxOutstanding = 32;
+    remoteRingDepth = 1024;
+    remoteSubmitBatch = 32;
+    remoteCompletionBatch = 32;
+    executionMode = 0;
+    asyncPageCacheWindow = 8;
+    frontierWorkerWarps = 4096;
+    spdkShmId = -1;
+    spdkMemSizeMb = 0;
+    spdkHugepageSingleSegments = false;
+    verify = false;
 }
 
 

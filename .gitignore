@@ -43,6 +43,7 @@
 !/README.md
 !/LICENSE
 !/CONTRIBUTING.md
+!benchmarks/bfs/REMOTE_BFS.md
 
 # Never track generated build trees, even if they contain generated source.
 build/

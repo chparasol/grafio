@@ -36,6 +36,11 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <stdexcept>
+#include <memory>
+#include <queue>
+#include <limits>
+#include <cerrno>
+#include <cstdlib>
 
 #include <nvm_ctrl.h>
 #include <nvm_types.h>
@@ -52,12 +57,98 @@
 #include <nvm_parallel_queue.h>
 #include <nvm_io.h>
 #include <page_cache.h>
+#include <async_page_cache_window.h>
+#ifdef BAM_ENABLE_NVMF_REMOTE
+#include <page_cache_remote_service.h>
+#include <page_cache_remote_backend.h>
+#endif
 #include <util.h>
 #include <chrono>
 #include <iostream>
 
 using error = std::runtime_error;
 using std::string;
+
+static bool env_flag_enabled(const char* name)
+{
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') {
+        return false;
+    }
+    return std::strcmp(value, "0") != 0 &&
+           std::strcmp(value, "false") != 0 &&
+           std::strcmp(value, "FALSE") != 0 &&
+           std::strcmp(value, "no") != 0 &&
+           std::strcmp(value, "NO") != 0 &&
+           std::strcmp(value, "off") != 0 &&
+           std::strcmp(value, "OFF") != 0;
+}
+
+static uint32_t env_u32_or(const char* name, uint32_t fallback)
+{
+    const char* value = std::getenv(name);
+    char* end = nullptr;
+    if (value == nullptr || *value == '\0') {
+        return fallback;
+    }
+    const unsigned long parsed = std::strtoul(value, &end, 0);
+    if (end == nullptr || *end != '\0' || parsed > UINT32_MAX) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+static cudaError_t advise_gpu_memory(const void* pointer,
+                                     size_t bytes,
+                                     cudaMemoryAdvise advice,
+                                     int device)
+{
+#if CUDART_VERSION >= 13000
+    cudaMemLocation location = {cudaMemLocationTypeDevice, device};
+    return cudaMemAdvise(pointer, bytes, advice, location);
+#else
+    return cudaMemAdvise(pointer, bytes, advice, device);
+#endif
+}
+
+#ifdef BAM_ENABLE_NVMF_REMOTE
+static PageCacheRemoteServiceOpts
+make_remote_service_opts(const Settings& settings, uint32_t page_size)
+{
+    PageCacheRemoteServiceOpts opts = {};
+    opts.name = "nvm_bfs_bench_remote";
+    opts.trid = settings.remoteTrid;
+    opts.requested_nsid = settings.remoteNsid;
+    opts.cuda_device = settings.cudaDevice;
+    opts.shm_id = settings.spdkShmId;
+    opts.mem_size_mb = static_cast<int>(settings.spdkMemSizeMb);
+    opts.hugepage_single_segments = settings.spdkHugepageSingleSegments;
+    opts.worker_count = settings.remoteWorkerCount;
+    opts.remote_queue_depth = settings.remoteQueueDepth;
+    opts.remote_queue_requests = settings.remoteQueueRequests;
+    opts.max_outstanding = settings.remoteMaxOutstanding;
+    opts.ring_depth = settings.remoteRingDepth;
+    opts.submit_batch = settings.remoteSubmitBatch;
+    opts.completion_batch = settings.remoteCompletionBatch;
+    opts.bounce_buffer_count = env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", 128);
+    opts.bounce_copy_timeout_ms =
+        env_u32_or("BAM_REMOTE_BOUNCE_COPY_TIMEOUT_MS", 30000);
+    opts.page_size = page_size;
+    opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
+    opts.enable_cooperative_gpu_bounce = false;
+    return opts;
+}
+
+static void sync_range_cache_view(range_t<uint64_t>* range,
+                                  array_t<uint64_t>* array)
+{
+    range->sync_cache_view();
+    cuda_err_chk(cudaMemcpy(array->adt.d_ranges + range->rdt.range_id,
+                            range->d_range_ptr,
+                            sizeof(range_d_t<uint64_t>),
+                            cudaMemcpyDeviceToDevice));
+}
+#endif
 //const char* const ctrls_paths[] = {"/dev/libnvm0","/dev/libnvm1",   "/dev/libnvm2", "/dev/libnvm3", "/dev/libnvm4", "/dev/libnvm5", "/dev/libnvm6", "/dev/libnvm7", "/dev/libnvm8", "/dev/libnvm9"};
 const char* const sam_ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/libnvm4", "/dev/libnvm9", "/dev/libnvm2", "/dev/libnvm3", "/dev/libnvm5", "/dev/libnvm6", "/dev/libnvm7", "/dev/libnvm8"};
 const char* const intel_ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/libnvm2", "/dev/libnvm3", "/dev/libnvm4", "/dev/libnvm5", "/dev/libnvm6", "/dev/libnvm7", "/dev/libnvm8", "/dev/libnvm9"};
@@ -102,7 +193,17 @@ typedef enum {
     COALESCE_HASH_HALF_PTR_PC = 23, 
     OPTIMIZED=26,
     OPTIMIZED_PC=27,
+    FRONTIER_WINDOW_PC=28,
 } impl_type;
+
+enum FrontierWindowMode : uint32_t {
+    FRONTIER_WINDOW_SYNC = 1,
+    FRONTIER_WINDOW_ASYNC = 2,
+};
+
+static constexpr uint32_t kFrontierWindowThreads = 128;
+static constexpr uint32_t kFrontierWindowWarpsPerBlock =
+    kFrontierWindowThreads / WARP_SIZE;
 
 typedef enum {
     GPUMEM = 0,
@@ -113,6 +214,56 @@ typedef enum {
     DRAGON_MAP = 5,
     BAFS_DIRECT = 6,
 } mem_type;
+
+static bool is_page_cache_impl(impl_type type)
+{
+    return type == BASELINE_PC || type == COALESCE_PC ||
+           type == COALESCE_CHUNK_PC || type == FRONTIER_BASELINE_PC ||
+           type == FRONTIER_COALESCE_PC ||
+           type == FRONTIER_COALESCE_PTR_PC ||
+           type == COALESCE_COARSE_PTR_PC ||
+           type == COALESCE_HASH_PTR_PC ||
+           type == COALESCE_HASH_COARSE_PTR_PC ||
+           type == COALESCE_HASH_HALF_PTR_PC || type == OPTIMIZED_PC ||
+           type == FRONTIER_WINDOW_PC;
+}
+
+static bool is_frontier_impl(impl_type type)
+{
+    return type == FRONTIER_BASELINE || type == FRONTIER_COALESCE ||
+           type == FRONTIER_BASELINE_PC ||
+           type == FRONTIER_COALESCE_PC ||
+           type == FRONTIER_COALESCE_PTR_PC ||
+           type == FRONTIER_WINDOW_PC;
+}
+
+static std::vector<uint32_t>
+cpu_bfs_labels(const std::vector<uint64_t>& offsets,
+               const std::vector<uint64_t>& edges,
+               uint32_t source)
+{
+    const size_t vertex_count = offsets.size() - 1;
+    std::vector<uint32_t> labels(vertex_count, MYINFINITY);
+    std::queue<uint32_t> frontier;
+    labels[source] = 0;
+    frontier.push(source);
+    while (!frontier.empty()) {
+        const uint32_t vertex = frontier.front();
+        frontier.pop();
+        for (uint64_t edge = offsets[vertex]; edge < offsets[vertex + 1];
+             ++edge) {
+            if (edge >= edges.size() || edges[edge] >= vertex_count) {
+                throw error("graph contains an out-of-range edge");
+            }
+            const uint32_t neighbor = static_cast<uint32_t>(edges[edge]);
+            if (labels[neighbor] == MYINFINITY) {
+                labels[neighbor] = labels[vertex] + 1;
+                frontier.push(neighbor);
+            }
+        }
+    }
+    return labels;
+}
 
 
 
@@ -447,6 +598,268 @@ void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int lev
                 }
             }
         }
+    }
+}
+
+struct BfsFrontierTaskPayload {
+    uint32_t vertex;
+    uint32_t queue_hint;
+    uint64_t current_edge;
+    uint64_t edge_end;
+    uint64_t page_edge_end;
+    uint64_t logical_page;
+};
+
+/*
+ * The sync and async experiments deliberately share this kernel.  Both use
+ * the same frontier assignment, page acquire/poll/release path, and neighbor
+ * expansion.  Sync supplies window=1 and keeps polling that task in place;
+ * async supplies a larger fixed window, allowing the scan to select another
+ * READY task while one or more pages are PENDING.
+ */
+__global__ __launch_bounds__(kFrontierWindowThreads)
+void kernel_frontier_window_pc(unsigned int* label,
+                              const unsigned int level,
+                              const uint64_t vertex_count,
+                              const uint64_t* vertex_list,
+                              array_d_t<uint64_t>* edge_array,
+                              const uint64_t frontier_size,
+                              unsigned long long* next_frontier_size,
+                              const uint32_t* current_frontier,
+                              uint32_t* next_frontier,
+                              const FrontierWindowMode mode,
+                              const uint32_t window,
+                              const uint64_t worker_warps,
+                              AsyncPageCacheStats* stats)
+{
+    __shared__ AsyncPageCacheTask<BfsFrontierTaskPayload>
+        tasks[kFrontierWindowWarpsPerBlock][kMaxAsyncPageCacheWindow];
+    __shared__ uint64_t next_task[kFrontierWindowWarpsPerBlock];
+    __shared__ int selected_task[kFrontierWindowWarpsPerBlock];
+    __shared__ int keep_running[kFrontierWindowWarpsPerBlock];
+
+    const uint32_t local_warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t warp_id =
+        static_cast<uint64_t>(blockIdx.x) *
+            kFrontierWindowWarpsPerBlock + local_warp;
+    const uint32_t effective_window =
+        mode == FRONTIER_WINDOW_SYNC ? 1u : window;
+    range_d_t<uint64_t>* range = &edge_array->d_ranges[0];
+
+    if (warp_id >= worker_warps) {
+        return;
+    }
+
+    if (lane == 0) {
+        next_task[local_warp] = warp_id;
+        selected_task[local_warp] = -1;
+        keep_running[local_warp] = 1;
+        for (uint32_t slot = 0; slot < effective_window; ++slot) {
+            reset_async_page_cache_task(&tasks[local_warp][slot]);
+        }
+    }
+    __syncwarp();
+
+    while (keep_running[local_warp] != 0) {
+        if (lane == 0) {
+            int selected = -1;
+            uint32_t pending = 0;
+            bool any_active = false;
+
+            for (uint32_t slot = 0; slot < effective_window; ++slot) {
+                AsyncPageCacheTask<BfsFrontierTaskPayload>* task =
+                    &tasks[local_warp][slot];
+
+                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY &&
+                    next_task[local_warp] < frontier_size) {
+                    const uint64_t frontier_index = next_task[local_warp];
+                    const uint32_t vertex =
+                        current_frontier[frontier_index];
+                    next_task[local_warp] += worker_warps;
+                    task->payload.vertex = vertex;
+                    task->payload.queue_hint =
+                        static_cast<uint32_t>(frontier_index);
+                    task->payload.current_edge = vertex_list[vertex];
+                    task->payload.edge_end = vertex_list[vertex + 1];
+                    task->token = {};
+                    task->suspended = 0;
+                    task->submission_counted = 0;
+                    task->eviction_counted = 0;
+                    task->follower_counted = 0;
+                    task->state = task->payload.current_edge <
+                                          task->payload.edge_end ?
+                        ASYNC_PAGE_CACHE_TASK_WAITING :
+                        ASYNC_PAGE_CACHE_TASK_EMPTY;
+                }
+
+                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY) {
+                    continue;
+                }
+                any_active = true;
+
+                if (task->state == ASYNC_PAGE_CACHE_TASK_WAITING) {
+                    uint32_t cache_slot = 0;
+                    PageCacheReadStatus status;
+                    const uint64_t current_edge = task->payload.current_edge;
+                    const uint64_t logical_page = range->get_page(current_edge);
+                    const uint64_t byte_in_page =
+                        range->get_subindex(current_edge);
+                    const uint64_t edges_in_page =
+                        (range->cache.page_size - byte_in_page) /
+                        sizeof(uint64_t);
+                    const uint64_t remaining =
+                        task->payload.edge_end - current_edge;
+                    const uint64_t page_edges =
+                        remaining < edges_in_page ? remaining : edges_in_page;
+
+                    task->payload.logical_page = logical_page;
+                    task->payload.page_edge_end = current_edge + page_edges;
+                    if (task->token.pin_held) {
+                        status = range->poll_page_read_async(
+                            &task->token, 8, &cache_slot);
+                    } else {
+                        status = range->try_acquire_page_async(
+                            logical_page,
+                            task->payload.queue_hint,
+                            static_cast<uint32_t>(page_edges),
+                            static_cast<uint32_t>(page_edges < 32 ?
+                                page_edges : 32),
+                            false,
+                            &task->token,
+                            &cache_slot);
+                    }
+
+                    if (!task->eviction_counted &&
+                        task->token.phase ==
+                            PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT) {
+                        atomicAdd(&stats->eviction_writebacks, 1ULL);
+                        task->eviction_counted = 1;
+                    }
+                    if (!task->submission_counted &&
+                        task->token.phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
+                        atomicAdd(&stats->submitted, 1ULL);
+                        task->submission_counted = 1;
+                    }
+                    if (!task->follower_counted &&
+                        task->token.phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
+                        atomicAdd(&stats->duplicate_miss_joined, 1ULL);
+                        task->follower_counted = 1;
+                    }
+
+                    if (status == PAGE_CACHE_READ_READY) {
+                        task->state = ASYNC_PAGE_CACHE_TASK_READY;
+                        if (task->suspended) {
+                            atomicAdd(&stats->resumed, 1ULL);
+                        }
+                    } else if (status == PAGE_CACHE_READ_PENDING ||
+                               status == PAGE_CACHE_READ_RETRY) {
+                        if (!task->suspended) {
+                            task->suspended = 1;
+                            atomicAdd(&stats->suspended, 1ULL);
+                        }
+                        if (status == PAGE_CACHE_READ_RETRY) {
+                            atomicAdd(&stats->retries, 1ULL);
+                        }
+                        ++pending;
+                    } else {
+                        atomicAdd(&stats->errors, 1ULL);
+                        page_cache_remote_fail(
+                            "frontier-window BFS adjacency read failed",
+                            task->token.request.remote_queue,
+                            task->token.request.opcode,
+                            range->get_backing_page(logical_page) *
+                                range->cache.n_blocks_per_page,
+                            range->cache.n_blocks_per_page,
+                            task->token.cache_slot,
+                            task->token.error != 0 ? task->token.error : -EIO);
+                    }
+                }
+
+                if (task->state == ASYNC_PAGE_CACHE_TASK_READY &&
+                    selected < 0) {
+                    selected = static_cast<int>(slot);
+                }
+            }
+
+            atomicMax(&stats->max_pending_per_warp, pending);
+            if (selected >= 0 && pending != 0) {
+                atomicAdd(&stats->ready_while_pending, 1ULL);
+            }
+            selected_task[local_warp] = selected;
+            keep_running[local_warp] =
+                selected >= 0 || any_active ||
+                next_task[local_warp] < frontier_size;
+        }
+        __syncwarp();
+
+        const int selected = selected_task[local_warp];
+        if (selected >= 0) {
+            AsyncPageCacheTask<BfsFrontierTaskPayload>* task =
+                &tasks[local_warp][selected];
+            uint8_t* page = reinterpret_cast<uint8_t*>(
+                range->get_cache_page_addr(task->token.cache_slot));
+            const uint64_t page_first_edge = task->payload.current_edge;
+            const uint64_t page_edge_end = task->payload.page_edge_end;
+            const uint64_t first_byte = range->get_subindex(page_first_edge);
+
+            for (uint64_t edge_base = page_first_edge;
+                 edge_base < page_edge_end;
+                 edge_base += 32) {
+                const uint64_t edge = edge_base + lane;
+                uint64_t neighbor = 0;
+                bool discovered = false;
+                if (edge < page_edge_end) {
+                    const uint64_t byte_offset = first_byte +
+                        (edge - page_first_edge) * sizeof(uint64_t);
+                    neighbor = *reinterpret_cast<const uint64_t*>(
+                        page + byte_offset);
+                }
+                if (edge < page_edge_end && neighbor < vertex_count) {
+                    discovered = atomicCAS(label + neighbor,
+                                           static_cast<unsigned int>(MYINFINITY),
+                                           level + 1) == MYINFINITY;
+                }
+                const uint32_t discovered_mask =
+                    __ballot_sync(0xffffffffu, discovered);
+                if (discovered) {
+                    const uint32_t leader = __ffs(discovered_mask) - 1;
+                    unsigned long long base = 0;
+                    if (lane == leader) {
+                        base = atomicAdd(next_frontier_size,
+                                         static_cast<unsigned long long>(
+                                             __popc(discovered_mask)));
+                    }
+                    base = __shfl_sync(discovered_mask, base, leader);
+                    const uint32_t lower_lanes = lane == 0 ? 0u :
+                        ((1u << lane) - 1u);
+                    next_frontier[base +
+                        __popc(discovered_mask & lower_lanes)] =
+                        static_cast<uint32_t>(neighbor);
+                }
+            }
+            __syncwarp();
+
+            if (lane == 0) {
+                range->release_page_async(&task->token);
+                task->payload.current_edge = task->payload.page_edge_end;
+                if (task->payload.current_edge >= task->payload.edge_end) {
+                    reset_async_page_cache_task(task);
+                } else {
+                    task->state = ASYNC_PAGE_CACHE_TASK_WAITING;
+                    task->suspended = 0;
+                    task->submission_counted = 0;
+                    task->eviction_counted = 0;
+                    task->follower_counted = 0;
+                }
+            }
+        } else if (keep_running[local_warp] != 0) {
+            /* In sync mode window is exactly one, so PENDING can only return
+             * here and the warp polls the same task again.  Async mode has
+             * already scanned every slot for another READY task. */
+            __nanosleep(64);
+        }
+        __syncwarp();
     }
 }
 
@@ -1163,6 +1576,10 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "%s\n", Settings::usageString(argv[0]).c_str());
         return 1;
     }
+    if (settings.input == nullptr) {
+        fprintf(stderr, "Missing required --input graph basename\n");
+        return 1;
+    }
 
     cudaDeviceProp properties;
     if (cudaGetDeviceProperties(&properties, settings.cudaDevice) != cudaSuccess)
@@ -1183,7 +1600,7 @@ int main(int argc, char *argv[]) {
     uint32_t *pad;
     uint32_t *label_d, level, zero, iter;
     uint64_t *vertexList_h, *vertexList_d;
-    EdgeT *edgeList_h, *edgeList_d;
+    EdgeT *edgeList_h = nullptr, *edgeList_d = nullptr;
     uint64_t vertex_count, edge_count, vertex_size, edge_size;
     uint64_t typeT, src;
     uint64_t numblocks, numthreads;
@@ -1204,14 +1621,45 @@ int main(int argc, char *argv[]) {
                  src = 0;
          }
          else {
-                 total_run = 2; 
+                 total_run = 1;
                  src = settings.src; 
          }
 
-         type = (impl_type) settings.type; 
+         type = (impl_type) settings.type;
+         if (settings.executionMode > FRONTIER_WINDOW_ASYNC) {
+             throw error("execution_mode must be 0 (legacy), 1 (sync), or 2 (async)");
+         }
+         if (settings.executionMode != 0) {
+             type = FRONTIER_WINDOW_PC;
+         } else if (type == FRONTIER_WINDOW_PC) {
+             throw error("impl_type=28 requires execution_mode=1 (sync) or 2 (async)");
+         }
          mem = (mem_type) settings.memalloc; 
 
          pc_page_size = settings.pageSize; 
+         if (pc_page_size < sizeof(uint64_t) ||
+             (pc_page_size & (pc_page_size - 1)) != 0) {
+             throw error("page_size must be a power of two and at least 8 bytes");
+         }
+         if (settings.executionMode == FRONTIER_WINDOW_ASYNC &&
+             (settings.asyncPageCacheWindow < 2 ||
+              settings.asyncPageCacheWindow > kMaxAsyncPageCacheWindow)) {
+             throw error("async_page_cache_window must be between 2 and 32 in async mode");
+         }
+         if (type == FRONTIER_WINDOW_PC &&
+             settings.numThreads != kFrontierWindowThreads) {
+             throw error("sync/async frontier window modes require threads=128");
+         }
+         if (type == FRONTIER_WINDOW_PC &&
+             settings.frontierWorkerWarps == 0) {
+             throw error("frontier_worker_warps must be greater than zero");
+         }
+         if (settings.remoteTrid != nullptr && !is_page_cache_impl(type)) {
+             throw error("remote_trid requires a page-cache BFS implementation");
+         }
+         if (type == FRONTIER_WINDOW_PC && mem != BAFS_DIRECT) {
+             throw error("sync/async frontier window modes require memalloc=6 (page cache)");
+         }
 
          uint64_t tile_size = 4096;
          if(settings.tsize == 0)
@@ -1219,7 +1667,11 @@ int main(int argc, char *argv[]) {
          else
              tile_size = settings.tsize; 
 
-         pc_pages = ceil((float)settings.maxPageCacheSize/pc_page_size);
+         if (settings.maxPageCacheSize < pc_page_size) {
+             throw error("maxPCSize must hold at least one page");
+         }
+         pc_pages = settings.maxPageCacheSize / pc_page_size +
+                    (settings.maxPageCacheSize % pc_page_size != 0);
 
          numthreads = settings.numThreads;
          
@@ -1277,8 +1729,15 @@ int main(int argc, char *argv[]) {
 
          printf("Edge: %llu\n", edge_count);
          fflush(stdout);
-         edge_size = edge_count * sizeof(EdgeT); //4096 padding for weights and edges. 
-         edge_size = edge_size + (4096 - (edge_size & 0xFFFULL));
+         if (edge_count > std::numeric_limits<uint64_t>::max() /
+                              sizeof(EdgeT)) {
+             throw error("edge list size overflows uint64_t");
+         }
+         const uint64_t edge_payload_size = edge_count * sizeof(EdgeT);
+         edge_size = edge_payload_size; // allocation includes page-aligned padding
+         if ((edge_size & 0xFFFULL) != 0) {
+             edge_size += 4096 - (edge_size & 0xFFFULL);
+         }
 
          edgeList_h = NULL;
          edgeList_d = NULL;
@@ -1313,7 +1772,9 @@ int main(int argc, char *argv[]) {
              case UVM_READONLY:
                  cuda_err_chk(cudaMallocManaged((void**)&edgeList_d, edge_size));
                  file.read((char*)edgeList_d, edge_size);
-                 cuda_err_chk(cudaMemAdvise(edgeList_d, edge_size, cudaMemAdviseSetReadMostly, settings.cudaDevice));
+                 cuda_err_chk(advise_gpu_memory(edgeList_d, edge_size,
+                                                cudaMemAdviseSetReadMostly,
+                                                settings.cudaDevice));
      
                  cuda_err_chk(cudaMemGetInfo(&freebyte, &totalbyte));
                  if (totalbyte < 16*1024*1024*1024ULL)
@@ -1352,7 +1813,10 @@ int main(int argc, char *argv[]) {
                  uint64_t edge_count_4k_aligned = ((edge_count + 2 + 4096 / sizeof(uint64_t)) / (4096 / sizeof(uint64_t))) * (4096 / sizeof(uint64_t));
                  uint64_t edge_size_4k_aligned = edge_count_4k_aligned * sizeof(uint64_t);
                  cuda_err_chk(cudaMallocManaged((void**)&edgeList_d, edge_size_4k_aligned));
-                 cuda_err_chk(cudaMemAdvise(edgeList_d, edge_size_4k_aligned, cudaMemAdviseSetAccessedBy, settings.cudaDevice));
+                 cuda_err_chk(advise_gpu_memory(edgeList_d,
+                                                edge_size_4k_aligned,
+                                                cudaMemAdviseSetAccessedBy,
+                                                settings.cudaDevice));
                  high_resolution_clock::time_point ft1 = high_resolution_clock::now();
                        
                  if (fread(edgeList_d, sizeof(uint64_t), edge_count_4k_aligned, file_temp) != edge_count + 2) {
@@ -1386,12 +1850,28 @@ int main(int argc, char *argv[]) {
                  printf("ERROR: Invalid Mem type specified\n");
                  break;
          }
+
+         std::vector<uint64_t> verification_edges;
+         if (settings.verify) {
+             verification_edges.resize(edge_count);
+             std::ifstream verification_file(edge_file,
+                                             std::ios::in |
+                                             std::ios::binary);
+             verification_file.seekg(2 * sizeof(uint64_t), std::ios::beg);
+             verification_file.read(
+                 reinterpret_cast<char*>(verification_edges.data()),
+                 edge_payload_size);
+             if (!verification_file) {
+                 throw error("failed to read the edge list for CPU verification");
+             }
+         }
+         file.close();
      
      
          printf("Allocation finished\n");
          fflush(stdout);
-         uint64_t n_pages = ceil(((float)edge_size)/pc_page_size);
-         uint64_t n_tiles = ceil(((float)edge_size)/tile_size);
+         uint64_t n_tiles = edge_size / tile_size +
+                            (edge_size % tile_size != 0);
          // Initialize values
          cuda_err_chk(cudaMemcpy(vertexList_d, vertexList_h, vertex_size, cudaMemcpyHostToDevice));
 
@@ -1432,6 +1912,7 @@ int main(int argc, char *argv[]) {
              case FRONTIER_BASELINE_PC:
              case FRONTIER_COALESCE_PC:
              case FRONTIER_COALESCE_PTR_PC:
+             case FRONTIER_WINDOW_PC:
                  break;
             
              case OPTIMIZED:
@@ -1450,14 +1931,19 @@ int main(int argc, char *argv[]) {
          avg_milliseconds = 0.0f;
 
 
-         if((type==BASELINE_PC)||(type == COALESCE_PC) ||(type == COALESCE_CHUNK_PC)||(type==FRONTIER_BASELINE_PC)||(type == FRONTIER_COALESCE_PC) || (type== FRONTIER_COALESCE_PTR_PC) ||(type == COALESCE_COARSE_PTR_PC) ||(type == COALESCE_HASH_PTR_PC) || (type == COALESCE_HASH_COARSE_PTR_PC) || (type == COALESCE_HASH_HALF_PTR_PC ) || (type == OPTIMIZED_PC)){
+         if (is_page_cache_impl(type)) {
                 printf("page size: %d, pc_entries: %llu tile_size:%llu\n", pc_page_size, pc_pages, tile_size);
                 fflush(stdout);
          }
 
-
-         std::vector<Controller*> ctrls(settings.n_ctrls);
-         if(mem == BAFS_DIRECT){
+         std::vector<Controller*> ctrls;
+#ifdef BAM_ENABLE_NVMF_REMOTE
+         std::unique_ptr<PageCacheRemoteService> remote_service;
+         PageCacheRemoteServiceOpts remote_opts = {};
+#endif
+         const auto backend_init_start = high_resolution_clock::now();
+         if (mem == BAFS_DIRECT && settings.remoteTrid == nullptr) {
+             ctrls.resize(settings.n_ctrls);
              cuda_err_chk(cudaSetDevice(settings.cudaDevice));
              for (size_t i = 0 ; i < settings.n_ctrls; i++)
                  ctrls[i] = new Controller(settings.ssdtype == 0 ? sam_ctrls_paths[i] : intel_ctrls_paths[i], settings.nvmNamespace, settings.cudaDevice, settings.queueDepth, settings.numQueues);
@@ -1470,26 +1956,140 @@ int main(int argc, char *argv[]) {
          printf("Initialization done.\n");
          fflush(stdout);
          
-         page_cache_t* h_pc; 
-         range_t<uint64_t>* h_range;
+         page_cache_t* h_pc = nullptr;
+         range_t<uint64_t>* h_range = nullptr;
          std::vector<range_t<uint64_t>*> vec_range(1);
-         array_t<uint64_t>* h_array; 
-         uint32_t* curr_frontier_d;
-         uint32_t* next_frontier_d;
+         array_t<uint64_t>* h_array = nullptr;
+         uint32_t* curr_frontier_d = nullptr;
+         uint32_t* next_frontier_d = nullptr;
+         AsyncPageCacheStats* async_stats_d = nullptr;
          
-         if((type==BASELINE_PC)||(type == COALESCE_PC) ||(type == COALESCE_CHUNK_PC)||(type==FRONTIER_BASELINE_PC)||(type == FRONTIER_COALESCE_PC) || (type== FRONTIER_COALESCE_PTR_PC) ||(type == COALESCE_COARSE_PTR_PC) ||(type == COALESCE_HASH_PTR_PC) || (type == COALESCE_HASH_COARSE_PTR_PC) || (type == COALESCE_HASH_HALF_PTR_PC ) || (type == OPTIMIZED_PC)){            
-            h_pc =new page_cache_t(pc_page_size, pc_pages, settings.cudaDevice, ctrls[0][0], (uint64_t) 64, ctrls);
-            h_range = new range_t<uint64_t>((uint64_t)0 ,(uint64_t)edge_count, (uint64_t) (ceil(settings.ofileoffset*1.0/pc_page_size)),(uint64_t)n_pages, (uint64_t)0, (uint64_t)pc_page_size, h_pc, settings.cudaDevice); //, (uint8_t*)edgeList_d);
+         if (is_page_cache_impl(type)) {
+            if (settings.ofileoffset >
+                std::numeric_limits<uint64_t>::max() - 2 * sizeof(uint64_t)) {
+                throw error("backing file offset overflows uint64_t");
+            }
+            const uint64_t edge_payload_offset =
+                settings.ofileoffset + 2 * sizeof(uint64_t);
+            const uint64_t backing_page = edge_payload_offset / pc_page_size;
+            const uint64_t page_start_offset =
+                edge_payload_offset % pc_page_size;
+            const uint64_t graph_pages =
+                (page_start_offset + edge_payload_size + pc_page_size - 1) /
+                pc_page_size;
+
+#ifdef BAM_ENABLE_NVMF_REMOTE
+            if (settings.remoteTrid != nullptr) {
+                remote_opts = make_remote_service_opts(
+                    settings, static_cast<uint32_t>(pc_page_size));
+                remote_service.reset(new PageCacheRemoteService());
+                remote_service->initialize(remote_opts);
+                const auto& ns_info = remote_service->namespace_info();
+                RemotePageCacheConfig remote_cache_config = {
+                    ns_info.sector_size,
+                    remote_opts.worker_count,
+                    remote_opts.max_outstanding,
+                    ns_info.nsid,
+                    1,
+                    ns_info.num_sectors
+                };
+                h_pc = new page_cache_t(pc_page_size,
+                                        pc_pages,
+                                        settings.cudaDevice,
+                                        (uint64_t)64,
+                                        remote_cache_config);
+            } else
+#else
+            if (settings.remoteTrid != nullptr) {
+                throw error("This BFS binary was built without BAM_ENABLE_NVMF_REMOTE");
+            } else
+#endif
+            {
+                if (ctrls.empty()) {
+                    throw error("local page-cache BFS requires at least one controller");
+                }
+                h_pc = new page_cache_t(pc_page_size,
+                                        pc_pages,
+                                        settings.cudaDevice,
+                                        ctrls[0][0],
+                                        (uint64_t)64,
+                                        ctrls,
+                                        settings.remoteWorkerCount);
+            }
+            h_range = new range_t<uint64_t>((uint64_t)0,
+                                            (uint64_t)edge_count,
+                                            backing_page,
+                                            graph_pages,
+                                            page_start_offset,
+                                            (uint64_t)pc_page_size,
+                                            h_pc,
+                                            settings.cudaDevice);
             vec_range[0] = h_range; 
-            h_array = new array_t<uint64_t>(edge_count, settings.ofileoffset, vec_range, settings.cudaDevice);
+            h_array = new array_t<uint64_t>(edge_count,
+                                            edge_payload_offset,
+                                            vec_range,
+                                            settings.cudaDevice);
+#ifdef BAM_ENABLE_NVMF_REMOTE
+            if (remote_service) {
+                remote_service->attach_page_cache(h_pc);
+                sync_range_cache_view(h_range, h_array);
+                remote_service->start();
+                if (type == FRONTIER_WINDOW_PC &&
+                    !remote_service->gpu_direct_enabled()) {
+                    throw error("sync/async frontier window BFS requires BAM_REMOTE_GPU_DIRECT=1");
+                }
+                const auto& ns_info = remote_service->namespace_info();
+                std::cout << "backend=remote mode="
+                          << (remote_service->gpu_direct_enabled() ?
+                              "gpu_direct" : "bounce")
+                          << " workers=" << remote_opts.worker_count
+                          << " remote_queue_depth="
+                          << remote_opts.remote_queue_depth
+                          << " remote_queue_requests="
+                          << remote_opts.remote_queue_requests
+                          << " ring_depth=" << remote_opts.ring_depth
+                          << " max_outstanding="
+                          << remote_opts.max_outstanding
+                          << " submit_batch=" << remote_opts.submit_batch
+                          << " completion_batch="
+                          << remote_opts.completion_batch
+                          << " nsid=" << ns_info.nsid
+                          << " sector_size=" << ns_info.sector_size
+                          << std::endl;
+            } else
+#endif
+            {
+                std::cout << "backend=local" << std::endl;
+            }
             
             printf("Page cache initialized\n");
             fflush(stdout);
          }
-         if ((type==FRONTIER_BASELINE)||(type == FRONTIER_COALESCE) ||(type==FRONTIER_BASELINE_PC)||(type == FRONTIER_COALESCE_PC)||(type==FRONTIER_COALESCE_PTR_PC)){
+         if (is_frontier_impl(type)) {
              cuda_err_chk(cudaMalloc((void**)&curr_frontier_d,  vertex_count * sizeof(uint32_t)));
              cuda_err_chk(cudaMalloc((void**)&next_frontier_d,  vertex_count * sizeof(uint32_t)));
          }
+         if (type == FRONTIER_WINDOW_PC) {
+             cuda_err_chk(cudaMalloc(&async_stats_d,
+                                     sizeof(AsyncPageCacheStats)));
+             std::cout << "frontier_window_config: mode="
+                       << (settings.executionMode == FRONTIER_WINDOW_SYNC ?
+                           "sync" : "async")
+                       << " window="
+                       << (settings.executionMode == FRONTIER_WINDOW_SYNC ?
+                           1 : settings.asyncPageCacheWindow)
+                       << " block_threads=" << numthreads
+                       << " configured_worker_warps="
+                       << settings.frontierWorkerWarps
+                       << std::endl;
+         } else if (type == FRONTIER_COALESCE_PTR_PC) {
+             std::cout << "frontier_window_config: mode=legacy_bam_ptr"
+                       << " block_threads=" << numthreads << std::endl;
+         }
+         const double backend_init_ms = duration<double, std::milli>(
+             high_resolution_clock::now() - backend_init_start).count();
+         std::cout << "backend_initialization_ms=" << backend_init_ms
+                   << " (excluded_from_traversal_time=1)" << std::endl;
          uint32_t* tmp_front;
 
 
@@ -1553,17 +2153,47 @@ int main(int argc, char *argv[]) {
         }
 
  
+#ifdef BAM_ENABLE_NVMF_REMOTE
+         std::vector<uint64_t> remote_submitted_before;
+         std::vector<uint64_t> remote_completed_before;
+         std::vector<uint64_t> remote_submitted_after;
+         std::vector<uint64_t> remote_completed_after;
+         PageCacheRemoteDebugCounters remote_debug_before = {};
+         PageCacheRemoteDebugCounters remote_debug_after = {};
+#endif
+
          // Set root
          for (int i = 0; i < total_run; i++) {
+             if (src >= vertex_count) {
+                 throw error("BFS source vertex is outside the graph");
+             }
              zero = 0;
              cuda_err_chk(cudaMemset(label_d, 0xFF, vertex_count * sizeof(uint32_t)));
              cuda_err_chk(cudaMemcpy(&label_d[src], &zero, sizeof(uint32_t), cudaMemcpyHostToDevice));
-             if ((type==FRONTIER_BASELINE)||(type == FRONTIER_COALESCE) ||(type==FRONTIER_BASELINE_PC)||(type == FRONTIER_COALESCE_PC)||(type==FRONTIER_COALESCE_PTR_PC)){
+             if (is_frontier_impl(type)) {
                  cuda_err_chk(cudaMemcpy(curr_frontier_d, &src, sizeof(uint32_t), cudaMemcpyHostToDevice));
              }
 
              level = 0;
              iter = 0;
+
+             if (is_page_cache_impl(type)) {
+                 h_array->reset_stats();
+             }
+             if (async_stats_d != nullptr) {
+                 cuda_err_chk(cudaMemset(async_stats_d,
+                                         0,
+                                         sizeof(AsyncPageCacheStats)));
+             }
+             cuda_err_chk(cudaDeviceSynchronize());
+#ifdef BAM_ENABLE_NVMF_REMOTE
+             if (remote_service) {
+                 remote_service->snapshot_counts(&remote_submitted_before,
+                                                  &remote_completed_before);
+                 remote_debug_before =
+                     h_pc->snapshot_remote_debug_counters();
+             }
+#endif
 
              cuda_err_chk(cudaEventRecord(start, 0));
    // printf("*****baseaddr: %p\n", h_pc->pdt.base_addr);
@@ -1708,6 +2338,42 @@ int main(int argc, char *argv[]) {
                          curr_frontier_d = next_frontier_d;
                          next_frontier_d = tmp_front;
                          break;
+                     case FRONTIER_WINDOW_PC:
+                     {
+                         const FrontierWindowMode window_mode =
+                             static_cast<FrontierWindowMode>(
+                                 settings.executionMode);
+                         const uint32_t window =
+                             window_mode == FRONTIER_WINDOW_SYNC ? 1u :
+                             settings.asyncPageCacheWindow;
+                         const uint64_t worker_warps = std::min(
+                             active,
+                             static_cast<uint64_t>(
+                                 settings.frontierWorkerWarps));
+                         numblocks =
+                             (worker_warps +
+                              kFrontierWindowWarpsPerBlock - 1) /
+                             kFrontierWindowWarpsPerBlock;
+                         assert(numblocks <= 0xFFFFFFFF);
+                         kernel_frontier_window_pc<<<numblocks, numthreads>>>(
+                             label_d,
+                             level,
+                             vertex_count,
+                             vertexList_d,
+                             h_array->d_array_ptr,
+                             active,
+                             reinterpret_cast<unsigned long long*>(changed_d),
+                             curr_frontier_d,
+                             next_frontier_d,
+                             window_mode,
+                             window,
+                             worker_warps,
+                             async_stats_d);
+                         tmp_front = curr_frontier_d;
+                         curr_frontier_d = next_frontier_d;
+                         next_frontier_d = tmp_front;
+                         break;
+                     }
                      case OPTIMIZED: 
                             kernel_optimized<<<numblocks, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d,firstVertexList_d, num_elems_in_cl, n_tiles,settings.stride);
                             break;
@@ -1738,14 +2404,126 @@ int main(int argc, char *argv[]) {
              cuda_err_chk(cudaEventRecord(end, 0));
              cuda_err_chk(cudaEventSynchronize(end));
              cuda_err_chk(cudaEventElapsedTime(&milliseconds, start, end));
+             std::vector<uint32_t> gpu_labels(vertex_count);
+             cuda_err_chk(cudaMemcpy(gpu_labels.data(), label_d,
+                                     vertex_count * sizeof(uint32_t),
+                                     cudaMemcpyDeviceToHost));
+             uint64_t traversed_edges = 0;
+             uint64_t reached_vertices = 0;
+             for (uint64_t vertex = 0; vertex < vertex_count; ++vertex) {
+                 if (gpu_labels[vertex] != MYINFINITY) {
+                     ++reached_vertices;
+                     traversed_edges += vertexList_h[vertex + 1] -
+                                        vertexList_h[vertex];
+                 }
+             }
+             const double traversal_seconds = milliseconds / 1000.0;
+             const double teps = traversal_seconds == 0.0 ? 0.0 :
+                 static_cast<double>(traversed_edges) / traversal_seconds;
+             RangeStats range_stats = {};
+             double cache_hit_ratio = 0.0;
+             if (is_page_cache_impl(type)) {
+                 range_stats = h_array->snapshot_stats();
+                 if (range_stats.logical_accesses != 0) {
+                     cache_hit_ratio =
+                         static_cast<double>(range_stats.hit_accesses) /
+                         static_cast<double>(range_stats.logical_accesses);
+                 }
+             }
+             AsyncPageCacheStats async_stats = {};
+             if (async_stats_d != nullptr) {
+                 cuda_err_chk(cudaMemcpy(&async_stats, async_stats_d,
+                                         sizeof(async_stats),
+                                         cudaMemcpyDeviceToHost));
+             }
+
+             if (settings.verify) {
+                 std::vector<uint64_t> host_offsets(
+                     vertexList_h, vertexList_h + vertex_count + 1);
+                 if (mem == UVM_DIRECT) {
+                     for (uint64_t& offset : host_offsets) {
+                         offset -= 2;
+                     }
+                 }
+                 const std::vector<uint32_t> cpu_labels =
+                     cpu_bfs_labels(host_offsets, verification_edges,
+                                    static_cast<uint32_t>(src));
+                 const bool verification_passed = cpu_labels == gpu_labels;
+                 std::cout << "correctness="
+                           << (verification_passed ? "PASS" : "FAIL")
+                           << std::endl;
+                 if (!verification_passed) {
+                     throw error("GPU BFS labels do not match CPU BFS labels");
+                 }
+             }
+
+#ifdef BAM_ENABLE_NVMF_REMOTE
+             uint64_t remote_page_reads = 0;
+             uint64_t remote_payload_bytes = 0;
+             if (remote_service) {
+                 remote_service->snapshot_counts(&remote_submitted_after,
+                                                  &remote_completed_after);
+                 remote_debug_after =
+                     h_pc->snapshot_remote_debug_counters();
+                 remote_page_reads = remote_debug_after.issue_count -
+                                     remote_debug_before.issue_count;
+                 uint64_t completed_reads = 0;
+                 for (size_t worker = 0;
+                      worker < remote_completed_after.size(); ++worker) {
+                     completed_reads += remote_completed_after[worker] -
+                                        remote_completed_before[worker];
+                 }
+                 remote_payload_bytes = completed_reads * pc_page_size;
+             }
+#else
+             const uint64_t remote_page_reads = 0;
+             const uint64_t remote_payload_bytes = 0;
+#endif
+             std::cout << "BFS Metrics:"
+                       << " frontier_mode="
+                       << (type == FRONTIER_WINDOW_PC ?
+                           (settings.executionMode == FRONTIER_WINDOW_SYNC ?
+                               "sync" : "async") :
+                           (type == FRONTIER_COALESCE_PTR_PC ?
+                               "legacy_bam_ptr" : "other"))
+                       << " frontier_window="
+                       << (type == FRONTIER_WINDOW_PC ?
+                           (settings.executionMode == FRONTIER_WINDOW_SYNC ?
+                               1 : settings.asyncPageCacheWindow) : 0)
+                       << " configured_worker_warps="
+                       << (type == FRONTIER_WINDOW_PC ?
+                           settings.frontierWorkerWarps : 0)
+                       << " traversal_time_ms=" << milliseconds
+                       << " teps=" << teps
+                       << " traversed_edges=" << traversed_edges
+                       << " reached_vertices=" << reached_vertices
+                       << " levels=" << iter
+                       << " remote_page_reads=" << remote_page_reads
+                       << " remote_payload_bytes=" << remote_payload_bytes
+                       << " cache_logical_accesses="
+                       << range_stats.logical_accesses
+                       << " cache_hits=" << range_stats.hit_accesses
+                       << " cache_misses=" << range_stats.miss_accesses
+                       << " cache_hit_ratio=" << cache_hit_ratio
+                       << " async_submitted=" << async_stats.submitted
+                       << " eviction_writebacks="
+                       << async_stats.eviction_writebacks
+                       << " suspend_count=" << async_stats.suspended
+                       << " resume_count=" << async_stats.resumed
+                       << " retry_count=" << async_stats.retries
+                       << " duplicate_miss_joined="
+                       << async_stats.duplicate_miss_joined
+                       << " ready_while_pending="
+                       << async_stats.ready_while_pending
+                       << " max_pending_per_warp="
+                       << async_stats.max_pending_per_warp
+                       << " async_errors=" << async_stats.errors
+                       << std::endl;
              if(iter > 1){
                  printf("run %*d: ", 3, i);
                  printf("src %*u, ", 10, src);
                  printf("iteration %*u, ", 3, iter);
                  printf("time %*f ms\n", 12, milliseconds);
-                 if(mem == BAFS_DIRECT) {
-                     h_array->print_reset_stats();
-                 }
                  fflush(stdout);
                  avg_milliseconds += (double)milliseconds;
 				 num_run++; 
@@ -1759,11 +2537,27 @@ int main(int argc, char *argv[]) {
              printf("\nBFS-%d Graph:%s \t Impl: %d \t SSD: %d \t CL: %d \t Cache: %llu \t Stride: %llu \t Coarse: %d \t AvgTime %f ms\n", i, filename.c_str(), type, settings.n_ctrls, settings.pageSize, settings.maxPageCacheSize, settings.stride, settings.coarse, milliseconds);
          }
          
-         free(vertexList_h);
-         if((type==BASELINE_PC)||(type == COALESCE_PC) ||(type == COALESCE_CHUNK_PC)||(type==FRONTIER_BASELINE_PC)||(type == FRONTIER_COALESCE_PC) || (type== FRONTIER_COALESCE_PTR_PC) ||(type == COALESCE_COARSE_PTR_PC) ||(type == COALESCE_HASH_PTR_PC) || (type == COALESCE_HASH_COARSE_PTR_PC) || (type == COALESCE_HASH_HALF_PTR_PC ) || (type == OPTIMIZED_PC)){            delete h_pc; 
-            delete h_range; 
-            delete h_array;
+#ifdef BAM_ENABLE_NVMF_REMOTE
+         if (remote_service) {
+             remote_service->stop();
+             if (remote_service->service_error() != 0) {
+                 throw error(string("Remote BFS service failed: ") +
+                             std::to_string(remote_service->service_error()));
+             }
          }
+#endif
+         free(vertexList_h);
+         if (is_page_cache_impl(type)) {
+            delete h_array;
+            delete h_range;
+            delete h_pc;
+         }
+         if (async_stats_d != nullptr)
+             cuda_err_chk(cudaFree(async_stats_d));
+         if (curr_frontier_d != nullptr)
+             cuda_err_chk(cudaFree(curr_frontier_d));
+         if (next_frontier_d != nullptr)
+             cuda_err_chk(cudaFree(next_frontier_d));
          if (edgeList_h)
              free(edgeList_h);
          cuda_err_chk(cudaFree(vertexList_d));
@@ -1777,8 +2571,8 @@ int main(int argc, char *argv[]) {
          if (edgeList_d)
              cuda_err_chk(cudaFree(edgeList_d));
          
-         for (size_t i = 0 ; i < settings.n_ctrls; i++)
-             delete ctrls[i];
+         for (Controller* controller : ctrls)
+             delete controller;
     }
     catch (const error& e){
         fprintf(stderr, "Unexpected error: %s\n", e.what());
