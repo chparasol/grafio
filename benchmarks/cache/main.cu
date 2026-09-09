@@ -27,6 +27,7 @@
 #include <nvm_parallel_queue.h>
 #include <nvm_io.h>
 #include <page_cache.h>
+#include <async_page_cache_window.h>
 #ifdef BAM_ENABLE_NVMF_REMOTE
 #include <page_cache_remote_service.h>
 #include <page_cache_remote_backend.h>
@@ -263,30 +264,9 @@ void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigne
 
 }
 
-static constexpr uint32_t kMaxAsyncPageCacheWindow = 32;
-
-struct AsyncPageCacheStats {
-    unsigned long long submitted;
-    unsigned long long eviction_writebacks;
-    unsigned long long suspended;
-    unsigned long long resumed;
-    unsigned long long retries;
-    unsigned long long duplicate_miss_joined;
-    unsigned long long ready_while_pending;
-    unsigned long long errors;
-    unsigned int max_pending_per_warp;
-};
-
-struct AsyncPageCacheTask {
-    PageCacheReadToken token;
+struct CacheAccessTaskPayload {
     uint64_t request_id;
     uint64_t logical_page;
-    uint8_t active;
-    uint8_t ready;
-    uint8_t suspended;
-    uint8_t submission_counted;
-    uint8_t eviction_counted;
-    uint8_t follower_counted;
 };
 
 /*
@@ -310,7 +290,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                                 uint32_t window,
                                 AsyncPageCacheStats* stats) {
     constexpr uint32_t kWarpsPerBlock = 2;
-    __shared__ AsyncPageCacheTask
+    __shared__ AsyncPageCacheTask<CacheAccessTaskPayload>
         tasks[kWarpsPerBlock][kMaxAsyncPageCacheWindow];
     __shared__ uint64_t next_request[kWarpsPerBlock];
     __shared__ int selected_task[kWarpsPerBlock];
@@ -349,17 +329,17 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
             bool any_active = false;
 
             for (uint32_t slot = 0; slot < window; ++slot) {
-                AsyncPageCacheTask* task = &tasks[local_warp][slot];
+                AsyncPageCacheTask<CacheAccessTaskPayload>* task =
+                    &tasks[local_warp][slot];
 
-                if (!task->active &&
+                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY &&
                     next_request[local_warp] < total_page_reads) {
-                    task->request_id = next_request[local_warp];
+                    task->payload.request_id = next_request[local_warp];
                     next_request[local_warp] += n_warps;
-                    task->logical_page = random_access != 0 ?
-                        assignment[task->request_id] :
-                        task->request_id % n_data_pages;
-                    task->active = 1;
-                    task->ready = 0;
+                    task->payload.logical_page = random_access != 0 ?
+                        assignment[task->payload.request_id] :
+                        task->payload.request_id % n_data_pages;
+                    task->state = ASYNC_PAGE_CACHE_TASK_WAITING;
                     task->suspended = 0;
                     task->submission_counted = 0;
                     task->eviction_counted = 0;
@@ -367,12 +347,12 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                     task->token = {};
                 }
 
-                if (!task->active) {
+                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY) {
                     continue;
                 }
                 any_active = true;
 
-                if (!task->ready) {
+                if (task->state == ASYNC_PAGE_CACHE_TASK_WAITING) {
                     uint32_t cache_slot = 0;
                     PageCacheReadStatus status;
 
@@ -381,7 +361,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                             &task->token, 8, &cache_slot);
                     } else {
                         status = range->try_acquire_page_async(
-                            task->logical_page,
+                            task->payload.logical_page,
                             (uint32_t)(warp_id + slot),
                             (uint32_t)elements_per_page,
                             (uint32_t)(elements_per_page < 32 ?
@@ -410,7 +390,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                     }
 
                     if (status == PAGE_CACHE_READ_READY) {
-                        task->ready = 1;
+                        task->state = ASYNC_PAGE_CACHE_TASK_READY;
                         if (task->suspended) {
                             atomicAdd(&stats->resumed, 1ULL);
                         }
@@ -430,7 +410,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                             "asynchronous page-cache access failed",
                             task->token.request.remote_queue,
                             task->token.request.opcode,
-                            range->get_backing_page(task->logical_page) *
+                            range->get_backing_page(task->payload.logical_page) *
                                 range->cache.n_blocks_per_page,
                             range->cache.n_blocks_per_page,
                             task->token.cache_slot,
@@ -439,7 +419,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
 
                 }
 
-                if (task->ready && selected < 0) {
+                if (task->state == ASYNC_PAGE_CACHE_TASK_READY && selected < 0) {
                     selected = (int)slot;
                 }
             }
@@ -457,7 +437,8 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
 
         const int selected = selected_task[local_warp];
         if (selected >= 0) {
-            AsyncPageCacheTask* task = &tasks[local_warp][selected];
+            AsyncPageCacheTask<CacheAccessTaskPayload>* task =
+                &tasks[local_warp][selected];
             T* page_data = reinterpret_cast<T*>(
                 range->get_cache_page_addr(task->token.cache_slot));
             for (uint64_t element = lane;
@@ -467,7 +448,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                     local_sum += page_data[element];
                 } else {
                     const T write_value = static_cast<T>(
-                        task->logical_page * elements_per_page + element);
+                        task->payload.logical_page * elements_per_page + element);
                     page_data[element] = write_value;
                     local_sum += write_value;
                 }
@@ -475,7 +456,7 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
             __syncwarp();
             if (lane == 0) {
                 range->release_page_async(&task->token);
-                *task = {};
+                reset_async_page_cache_task(task);
             }
         } else if (keep_running[local_warp] != 0) {
             __nanosleep(64);
