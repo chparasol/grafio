@@ -19,6 +19,8 @@
 #include <chrono>
 #include <thread>
 #include <map>
+#include <numeric>
+#include <random>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -45,6 +47,38 @@
 
 using error = std::runtime_error;
 using std::string;
+
+static string
+trid_field(const char* trid, const char* field)
+{
+    if (trid == nullptr || field == nullptr) {
+        return {};
+    }
+
+    const string text(trid);
+    const string prefix_colon = string(field) + ":";
+    const string prefix_equal = string(field) + "=";
+    size_t begin = text.find(prefix_colon);
+    size_t prefix_size = prefix_colon.size();
+    if (begin == string::npos) {
+        begin = text.find(prefix_equal);
+        prefix_size = prefix_equal.size();
+    }
+    if (begin == string::npos || (begin != 0 && text[begin - 1] != ' ')) {
+        return {};
+    }
+    begin += prefix_size;
+    const size_t end = text.find(' ', begin);
+    return text.substr(begin, end == string::npos ? string::npos : end - begin);
+}
+
+__forceinline__ __device__ uint64_t
+globaltimer_ns()
+{
+    uint64_t value;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value) :: "memory");
+    return value;
+}
 
 static bool
 env_flag_enabled(const char* name)
@@ -91,19 +125,21 @@ remote_async_depth_from_env()
     unsigned long parsed;
 
     if (value == nullptr || *value == '\0') {
-        return 1;
+        // Preserve the historic default: async is enabled only when the
+        // environment variable is explicitly set to a non-zero depth.
+        return 0;
     }
 
     errno = 0;
     parsed = std::strtoul(value, &end, 0);
     if (errno != 0 || end == value || end == nullptr || *end != '\0' ||
         parsed > UINT32_MAX) {
-        throw error("BAM_REMOTE_ASYNC_DEPTH must be 0, 1, 2, 4, or 8");
+        throw error("BAM_REMOTE_ASYNC_DEPTH must be 0, 1, 2, 4, 8, 16, or 32");
     }
 
     if (parsed != 0 && parsed != 1 && parsed != 2 && parsed != 4 &&
-        parsed != 8) {
-        throw error("BAM_REMOTE_ASYNC_DEPTH must be 0, 1, 2, 4, or 8");
+        parsed != 8 && parsed != 16 && parsed != 32) {
+        throw error("BAM_REMOTE_ASYNC_DEPTH must be 0, 1, 2, 4, 8, 16, or 32");
     }
 
     return static_cast<uint32_t>(parsed);
@@ -405,6 +441,7 @@ void sequential_remote_access_kernel(page_cache_d_t* pc,
                                      uint64_t active_threads,
                                      uint64_t target_ops,
                                      unsigned long long* req_count,
+                                     uint64_t* latency_ns,
                                      uint32_t access_type,
                                      uint8_t* access_type_assignment) {
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -422,12 +459,14 @@ void sequential_remote_access_kernel(page_cache_d_t* pc,
             (request_id * static_cast<uint64_t>(req_size)) / sector_size;
         const uint8_t assigned_access_type =
             access_type == MIXED ? access_type_assignment[request_id] : access_type;
+        const uint64_t request_start_ns = globaltimer_ns();
         submit_remote_block_access(pc,
                                    starting_lba,
                                    n_blocks,
                                    tid,
                                    access_type,
                                    assigned_access_type);
+        latency_ns[request_id] = globaltimer_ns() - request_start_ns;
         atomicAdd(req_count, 1ULL);
     }
 }
@@ -438,6 +477,7 @@ void random_remote_access_kernel(page_cache_d_t* pc,
                                  uint64_t active_threads,
                                  uint64_t target_ops,
                                  unsigned long long* req_count,
+                                 uint64_t* latency_ns,
                                  const uint64_t* assignment,
                                  uint32_t access_type,
                                  uint8_t* access_type_assignment) {
@@ -456,12 +496,14 @@ void random_remote_access_kernel(page_cache_d_t* pc,
             (assignment[request_id] * static_cast<uint64_t>(req_size)) / sector_size;
         const uint8_t assigned_access_type =
             access_type == MIXED ? access_type_assignment[request_id] : access_type;
+        const uint64_t request_start_ns = globaltimer_ns();
         submit_remote_block_access(pc,
                                    starting_lba,
                                    n_blocks,
                                    tid,
                                    access_type,
                                    assigned_access_type);
+        latency_ns[request_id] = globaltimer_ns() - request_start_ns;
         atomicAdd(req_count, 1ULL);
     }
 }
@@ -474,6 +516,7 @@ struct RemoteAsyncPending {
     uint64_t starting_lba;
     unsigned long long pc_entry;
     uint8_t opcode;
+    uint64_t start_ns;
     bool active;
 };
 
@@ -488,9 +531,14 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
                              uint8_t opcode,
                              bool warp_batch_submit,
                              unsigned long long* submitted_count,
-                             unsigned long long* completed_count) {
-    static_assert(AsyncDepth == 2 || AsyncDepth == 4 || AsyncDepth == 8,
-                  "supported remote async depths are 2, 4, and 8");
+                             unsigned long long* completed_count,
+                             unsigned long long* pending_time_ns,
+                             unsigned long long* observation_time_ns,
+                             unsigned long long* ready_while_pending_issues,
+                             uint64_t* latency_ns) {
+    static_assert(AsyncDepth == 1 || AsyncDepth == 2 || AsyncDepth == 4 ||
+                      AsyncDepth == 8 || AsyncDepth == 16 || AsyncDepth == 32,
+                  "supported remote async depths are 1, 2, 4, 8, 16, and 32");
     constexpr uint32_t progress_budget = 8;
     constexpr uint32_t min_empty_progress_sleep_cycles = 64;
     constexpr uint32_t max_empty_progress_backoff = 4;
@@ -528,9 +576,18 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
     uint64_t next_request_id = tid;
     uint32_t pending_count = 0;
     uint32_t empty_progress_backoff = 0;
+    unsigned long long local_pending_time_ns = 0;
+    unsigned long long local_observation_time_ns = 0;
+    unsigned long long local_ready_while_pending_issues = 0;
+    uint64_t last_observation_ns = globaltimer_ns();
 
     while (__any_sync(warp_mask,
                       next_request_id < target_ops || pending_count != 0)) {
+        const uint64_t observation_ns = globaltimer_ns();
+        const uint64_t observation_delta_ns = observation_ns - last_observation_ns;
+        local_pending_time_ns += static_cast<unsigned long long>(pending_count) * observation_delta_ns;
+        local_observation_time_ns += observation_delta_ns;
+        last_observation_ns = observation_ns;
         /* Every live lane visits every compile-time slot so the issue helper
          * can form queue-local warp batches even when ownership and completion
          * timing differ between lanes. */
@@ -552,6 +609,7 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
             const unsigned long long pc_entry = submit_request ?
                 pending[slot].pc_entry :
                 0;
+            const uint64_t request_start_ns = submit_request ? globaltimer_ns() : 0;
             int rc = 0;
             if (warp_batch_submit) {
                 rc = page_cache_remote_issue_request_direct_warp_batch(
@@ -593,7 +651,11 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
             pending[slot].request_id = request_id;
             pending[slot].starting_lba = starting_lba;
             pending[slot].opcode = opcode;
+            pending[slot].start_ns = request_start_ns;
             pending[slot].active = true;
+            if (pending_count != 0) {
+                local_ready_while_pending_issues++;
+            }
             pending_count++;
             atomicAdd(submitted_count, 1ULL);
             next_request_id += active_threads;
@@ -642,6 +704,8 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
             pending[slot].active = false;
             pending_count--;
             completed_any = true;
+            latency_ns[pending[slot].request_id] =
+                globaltimer_ns() - pending[slot].start_ns;
             atomicAdd(completed_count, 1ULL);
         }
 
@@ -704,6 +768,13 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
             }
         }
     }
+    const uint64_t final_observation_ns = globaltimer_ns();
+    const uint64_t final_observation_delta_ns = final_observation_ns - last_observation_ns;
+    local_pending_time_ns += static_cast<unsigned long long>(pending_count) * final_observation_delta_ns;
+    local_observation_time_ns += final_observation_delta_ns;
+    atomicAdd(pending_time_ns, local_pending_time_ns);
+    atomicAdd(observation_time_ns, local_observation_time_ns);
+    atomicAdd(ready_while_pending_issues, local_ready_while_pending_issues);
 }
 
 int main(int argc, char** argv) {
@@ -732,7 +803,10 @@ int main(int argc, char** argv) {
 
         const char* input_f;
         const uint32_t remote_async_depth = remote_async_depth_from_env();
-        const bool remote_async_enabled = remote_async_depth > 1;
+        // Depth one is intentionally the same asynchronous kernel and API
+        // path as deeper runs; it only permits one pending request per GPU
+        // execution context.  Zero remains the explicit legacy-sync mode.
+        const bool remote_async_enabled = remote_async_depth != 0;
         const uint64_t requested_remote_async_window =
             remote_async_window_from_env();
         const uint64_t requested_remote_async_threads =
@@ -817,13 +891,13 @@ int main(int argc, char** argv) {
         uint64_t configured_remote_async_window = 0;
 
         if (remote_async_enabled && settings.remoteTrid == nullptr) {
-            throw error("BAM_REMOTE_ASYNC_DEPTH=2, 4, or 8 requires the remote backend");
+            throw error("BAM_REMOTE_ASYNC_DEPTH=1, 2, 4, 8, 16, or 32 requires the remote backend");
         }
         if (remote_async_enabled &&
             settings.accessType != READ &&
             settings.accessType != WRITE) {
             throw error(
-                "BAM_REMOTE_ASYNC_DEPTH=2, 4, or 8 supports read or write access; "
+                "BAM_REMOTE_ASYNC_DEPTH=1, 2, 4, 8, 16, or 32 supports read or write access; "
                 "mixed access remains unsupported");
         }
 
@@ -848,6 +922,24 @@ int main(int argc, char** argv) {
         if (target_ops > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
             throw error("target request count is too large for host request metadata");
         }
+        if (settings.remoteTrid != nullptr && settings.accessType == WRITE &&
+            !settings.allowDestructiveWrite) {
+            throw error(
+                "remote write requires --allow_destructive_write=true and a dedicated block namespace");
+        }
+        const string configured_remote_nqn =
+            trid_field(settings.remoteTrid, "subnqn");
+        if (settings.remoteTrid != nullptr && settings.expectedRemoteNqn != nullptr &&
+            configured_remote_nqn != settings.expectedRemoteNqn) {
+            throw error(
+                "remote TRID subnqn does not match --expected_remote_nqn: configured='" +
+                configured_remote_nqn + "' expected='" + settings.expectedRemoteNqn + "'");
+        }
+        if (settings.remoteTrid != nullptr && settings.forbiddenRemoteNqn != nullptr &&
+            configured_remote_nqn == settings.forbiddenRemoteNqn) {
+            throw error(
+                "remote TRID subnqn matches --forbidden_remote_nqn; refusing access to the graph namespace");
+        }
         uint64_t total_cache_size = (page_size * n_pages);
         //uint64_t n_pages = total_cache_size/page_size;
         //
@@ -871,6 +963,15 @@ int main(int argc, char** argv) {
             }
             const uint64_t namespace_bytes =
                 ns_info.num_sectors * static_cast<uint64_t>(ns_info.sector_size);
+            if (settings.remoteNsid != 0 && ns_info.nsid != settings.remoteNsid) {
+                throw error(
+                    "connected namespace NSID does not match --remote_nsid: connected=" +
+                    std::to_string(ns_info.nsid) + " expected=" +
+                    std::to_string(settings.remoteNsid));
+            }
+            if (page_size % ns_info.sector_size != 0) {
+                throw error("page_size must be an exact multiple of remote sector_size");
+            }
             if (settings.random) {
                 if (settings.datasetPages >
                     std::numeric_limits<uint64_t>::max() / page_size) {
@@ -911,7 +1012,7 @@ int main(int argc, char** argv) {
             const bool gpu_direct_enabled = remote_service->gpu_direct_enabled();
             if (remote_async_enabled && !gpu_direct_enabled) {
                 throw error(
-                    "BAM_REMOTE_ASYNC_DEPTH=2, 4, or 8 currently supports gpu-direct only");
+                    "BAM_REMOTE_ASYNC_DEPTH=1, 2, 4, 8, 16, or 32 currently supports gpu-direct only");
             }
             if (remote_async_enabled) {
                 const uint64_t async_depth = remote_async_depth;
@@ -1045,6 +1146,9 @@ int main(int argc, char** argv) {
             }
             std::cout << "remote block backend enabled"
                       << " mode=" << (gpu_direct_enabled ? "gpu_direct" : "bounce")
+                      << " execution_path=" << (remote_async_enabled ? "grafio_async" : "legacy_sync")
+                      << " mpsc_request_ring=" << (remote_mpsc_request_ring ? 1 : 0)
+                      << " warp_batch_submit=" << (remote_warp_batch_submit ? 1 : 0)
                       << " local_controllers=0"
                       << " workers=" << remote_opts.worker_count
                       << " remote_queue_depth=" << remote_opts.remote_queue_depth
@@ -1058,10 +1162,24 @@ int main(int argc, char** argv) {
                           << " bounce_copy_timeout_ms=" << remote_opts.bounce_copy_timeout_ms;
             }
             std::cout
+                      << " subnqn=" << configured_remote_nqn
                       << " nsid=" << ns_info.nsid
                       << " sector_size=" << ns_info.sector_size
                       << " num_sectors=" << ns_info.num_sectors
                       << " namespace_bytes=" << namespace_bytes
+                      << std::endl;
+            const uint64_t accessed_bytes = settings.random ?
+                settings.datasetPages * page_size : settings.totalBytes;
+            std::cout << "remote namespace guard"
+                      << " expected_subnqn="
+                      << (settings.expectedRemoteNqn == nullptr ? "unset" : settings.expectedRemoteNqn)
+                      << " forbidden_subnqn="
+                      << (settings.forbiddenRemoteNqn == nullptr ? "unset" : settings.forbiddenRemoteNqn)
+                      << " destructive_write_allowed="
+                      << (settings.allowDestructiveWrite ? 1 : 0)
+                      << " operation=" << (settings.accessType == WRITE ? "write" : "read")
+                      << " byte_range=[0," << accessed_bytes << ")"
+                      << " lba_range=[0," << (accessed_bytes / ns_info.sector_size) << ")"
                       << std::endl;
         } else
 #else
@@ -1113,9 +1231,23 @@ int main(int argc, char** argv) {
         cuda_err_chk(cudaMalloc(&d_req_count, sizeof(unsigned long long)));
         cuda_err_chk(cudaMemset(d_req_count, 0, sizeof(unsigned long long)));
         unsigned long long* d_submitted_count = nullptr;
+        unsigned long long* d_async_pending_time_ns = nullptr;
+        unsigned long long* d_async_observation_time_ns = nullptr;
+        unsigned long long* d_async_ready_while_pending_issues = nullptr;
         if (remote_async_enabled) {
             cuda_err_chk(cudaMalloc(&d_submitted_count, sizeof(unsigned long long)));
             cuda_err_chk(cudaMemset(d_submitted_count, 0, sizeof(unsigned long long)));
+            cuda_err_chk(cudaMalloc(&d_async_pending_time_ns, sizeof(unsigned long long)));
+            cuda_err_chk(cudaMalloc(&d_async_observation_time_ns, sizeof(unsigned long long)));
+            cuda_err_chk(cudaMalloc(&d_async_ready_while_pending_issues, sizeof(unsigned long long)));
+            cuda_err_chk(cudaMemset(d_async_pending_time_ns, 0, sizeof(unsigned long long)));
+            cuda_err_chk(cudaMemset(d_async_observation_time_ns, 0, sizeof(unsigned long long)));
+            cuda_err_chk(cudaMemset(d_async_ready_while_pending_issues, 0, sizeof(unsigned long long)));
+        }
+        uint64_t* d_latency_ns = nullptr;
+        if (settings.remoteTrid != nullptr) {
+            cuda_err_chk(cudaMalloc(&d_latency_ns, target_ops * sizeof(uint64_t)));
+            cuda_err_chk(cudaMemset(d_latency_ns, 0, target_ops * sizeof(uint64_t)));
         }
 
         char st[15];
@@ -1124,12 +1256,24 @@ int main(int argc, char** argv) {
         uint64_t* assignment;
         uint64_t* d_assignment = nullptr;
         if (settings.random) {
+            if (dataset_pages > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
+                throw error("dataset_pages is too large for the random permutation");
+            }
+            std::vector<uint64_t> permutation(static_cast<size_t>(dataset_pages));
+            std::iota(permutation.begin(), permutation.end(), uint64_t{0});
+            std::mt19937_64 generator(settings.randomSeed);
+            std::shuffle(permutation.begin(), permutation.end(), generator);
             assignment = (uint64_t*) malloc(target_ops*sizeof(uint64_t));
             if (assignment == nullptr) {
                 throw error("failed to allocate random request assignments");
             }
-            for (uint64_t i = 0; i < target_ops; i++)
-                assignment[i] = rand() % dataset_pages;
+            std::copy_n(permutation.begin(), static_cast<size_t>(target_ops), assignment);
+            std::cout << "random assignment"
+                      << " algorithm=mt19937_64_fisher_yates"
+                      << " seed=" << settings.randomSeed
+                      << " dataset_pages=" << dataset_pages
+                      << " target_ops=" << target_ops
+                      << " unique=1" << std::endl;
 
 
             cuda_err_chk(cudaMalloc(&d_assignment, target_ops*sizeof(uint64_t)));
@@ -1168,7 +1312,23 @@ int main(int argc, char** argv) {
                 settings.accessType == WRITE ?
                     BAM_NVMF_OP_WRITE :
                     BAM_NVMF_OP_READ;
-            if (remote_async_depth == 2) {
+            if (remote_async_depth == 1) {
+                gpu_direct_async_kernel<1><<<g_size, b_size>>>(
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    configured_remote_async_window,
+                    target_ops,
+                    settings.random ? d_assignment : nullptr,
+                    remote_async_opcode,
+                    remote_warp_batch_submit,
+                    d_submitted_count,
+                    d_req_count,
+                    d_async_pending_time_ns,
+                    d_async_observation_time_ns,
+                    d_async_ready_while_pending_issues,
+                    d_latency_ns);
+            } else if (remote_async_depth == 2) {
                 gpu_direct_async_kernel<2><<<g_size, b_size>>>(
                     d_pc,
                     page_size,
@@ -1179,7 +1339,11 @@ int main(int argc, char** argv) {
                     remote_async_opcode,
                     remote_warp_batch_submit,
                     d_submitted_count,
-                    d_req_count);
+                    d_req_count,
+                    d_async_pending_time_ns,
+                    d_async_observation_time_ns,
+                    d_async_ready_while_pending_issues,
+                    d_latency_ns);
             } else if (remote_async_depth == 4) {
                 gpu_direct_async_kernel<4><<<g_size, b_size>>>(
                     d_pc,
@@ -1191,7 +1355,11 @@ int main(int argc, char** argv) {
                     remote_async_opcode,
                     remote_warp_batch_submit,
                     d_submitted_count,
-                    d_req_count);
+                    d_req_count,
+                    d_async_pending_time_ns,
+                    d_async_observation_time_ns,
+                    d_async_ready_while_pending_issues,
+                    d_latency_ns);
             } else if (remote_async_depth == 8) {
                 gpu_direct_async_kernel<8><<<g_size, b_size>>>(
                     d_pc,
@@ -1203,7 +1371,43 @@ int main(int argc, char** argv) {
                     remote_async_opcode,
                     remote_warp_batch_submit,
                     d_submitted_count,
-                    d_req_count);
+                    d_req_count,
+                    d_async_pending_time_ns,
+                    d_async_observation_time_ns,
+                    d_async_ready_while_pending_issues,
+                    d_latency_ns);
+            } else if (remote_async_depth == 16) {
+                gpu_direct_async_kernel<16><<<g_size, b_size>>>(
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    configured_remote_async_window,
+                    target_ops,
+                    settings.random ? d_assignment : nullptr,
+                    remote_async_opcode,
+                    remote_warp_batch_submit,
+                    d_submitted_count,
+                    d_req_count,
+                    d_async_pending_time_ns,
+                    d_async_observation_time_ns,
+                    d_async_ready_while_pending_issues,
+                    d_latency_ns);
+            } else if (remote_async_depth == 32) {
+                gpu_direct_async_kernel<32><<<g_size, b_size>>>(
+                    d_pc,
+                    page_size,
+                    active_threads,
+                    configured_remote_async_window,
+                    target_ops,
+                    settings.random ? d_assignment : nullptr,
+                    remote_async_opcode,
+                    remote_warp_batch_submit,
+                    d_submitted_count,
+                    d_req_count,
+                    d_async_pending_time_ns,
+                    d_async_observation_time_ns,
+                    d_async_ready_while_pending_issues,
+                    d_latency_ns);
             } else if (settings.random) {
                 random_remote_access_kernel<<<g_size, b_size>>>(
                     d_pc,
@@ -1211,6 +1415,7 @@ int main(int argc, char** argv) {
                     active_threads,
                     target_ops,
                     d_req_count,
+                    d_latency_ns,
                     d_assignment,
                     settings.accessType,
                     d_access_assignment);
@@ -1221,6 +1426,7 @@ int main(int argc, char** argv) {
                     active_threads,
                     target_ops,
                     d_req_count,
+                    d_latency_ns,
                     settings.accessType,
                     d_access_assignment);
             }
@@ -1327,6 +1533,29 @@ int main(int argc, char** argv) {
                             std::to_string(target_ops) + " but submitted " +
                             std::to_string(submitted_ios));
             }
+            unsigned long long pending_time_ns = 0;
+            unsigned long long observation_time_ns = 0;
+            unsigned long long ready_while_pending_issues = 0;
+            cuda_err_chk(cudaMemcpy(&pending_time_ns, d_async_pending_time_ns,
+                                    sizeof(pending_time_ns), cudaMemcpyDeviceToHost));
+            cuda_err_chk(cudaMemcpy(&observation_time_ns, d_async_observation_time_ns,
+                                    sizeof(observation_time_ns), cudaMemcpyDeviceToHost));
+            cuda_err_chk(cudaMemcpy(&ready_while_pending_issues,
+                                    d_async_ready_while_pending_issues,
+                                    sizeof(ready_while_pending_issues), cudaMemcpyDeviceToHost));
+            const double average_outstanding = observation_time_ns == 0 ? 0.0 :
+                static_cast<double>(pending_time_ns) /
+                    static_cast<double>(observation_time_ns) * active_threads;
+            const double ready_while_pending_fraction = submitted_ios == 0 ? 0.0 :
+                static_cast<double>(ready_while_pending_issues) /
+                    static_cast<double>(submitted_ios);
+            std::cout << std::setprecision(12) << "remote async overlap"
+                      << " average_outstanding=" << average_outstanding
+                      << " average_outstanding_timer=globaltimer_thread_weighted"
+                      << " ready_while_pending_issues=" << ready_while_pending_issues
+                      << " ready_while_pending_fraction=" << ready_while_pending_fraction
+                      << " configured_window=" << configured_remote_async_window
+                      << std::endl;
         }
         if (completed_ios != target_ops) {
             throw error(string("completed I/O count mismatch: expected ") +
@@ -1334,16 +1563,62 @@ int main(int argc, char** argv) {
                         std::to_string(completed_ios));
         }
 
+        std::vector<uint64_t> latency_samples_ns;
+        if (d_latency_ns != nullptr) {
+            latency_samples_ns.resize(static_cast<size_t>(target_ops));
+            cuda_err_chk(cudaMemcpy(latency_samples_ns.data(), d_latency_ns,
+                                    target_ops * sizeof(uint64_t),
+                                    cudaMemcpyDeviceToHost));
+            const auto missing_sample = std::find(latency_samples_ns.begin(),
+                                                  latency_samples_ns.end(),
+                                                  uint64_t{0});
+            if (missing_sample != latency_samples_ns.end()) {
+                throw error("latency sample is zero or missing");
+            }
+            if (settings.latencyOutput != nullptr) {
+                std::ofstream latency_file(settings.latencyOutput,
+                                           std::ios::out | std::ios::trunc);
+                if (!latency_file) {
+                    throw error(string("failed to open latency_output: ") +
+                                settings.latencyOutput);
+                }
+                latency_file << "latency_ns\n";
+                for (const uint64_t sample : latency_samples_ns) {
+                    latency_file << sample << '\n';
+                }
+                if (!latency_file) {
+                    throw error(string("failed to write latency_output: ") +
+                                settings.latencyOutput);
+                }
+            }
+            long double latency_sum_ns = 0.0L;
+            for (const uint64_t sample : latency_samples_ns) {
+                latency_sum_ns += static_cast<long double>(sample);
+            }
+            std::sort(latency_samples_ns.begin(), latency_samples_ns.end());
+            const auto nearest_rank = [&latency_samples_ns](uint64_t percentile) {
+                const uint64_t count = latency_samples_ns.size();
+                uint64_t rank = (percentile * count + 99) / 100;
+                rank = std::max<uint64_t>(rank, 1);
+                return latency_samples_ns[static_cast<size_t>(rank - 1)];
+            };
+            const double average_us = static_cast<double>(
+                latency_sum_ns / static_cast<long double>(target_ops) / 1000.0L);
+            std::cout << std::setprecision(12) << "request latency"
+                      << " timer=globaltimer_ns"
+                      << " samples=" << target_ops
+                      << " average_us=" << average_us
+                      << " p50_us=" << (nearest_rank(50) / 1000.0)
+                      << " p95_us=" << (nearest_rank(95) / 1000.0)
+                      << " p99_us=" << (nearest_rank(99) / 1000.0)
+                      << " max_us=" << (latency_samples_ns.back() / 1000.0)
+                      << " output="
+                      << (settings.latencyOutput == nullptr ? "unset" : settings.latencyOutput)
+                      << std::endl;
+        }
+
         double elapsed = after - before;
-        uint64_t ios = completed_ios;
-        uint64_t data = ios*page_size;
-        double iops = ((double)ios)/(elapsed/1000000);
-        double bandwidth = (((double)data)/(elapsed/1000000))/(1024ULL*1024ULL*1024ULL);
-        std::cout << std::dec << "Elapsed Time: " << elapsed
-                  << "\tExpected Ops: " << target_ops
-                  << "\tCompleted Ops: " << ios
-                  << "\tData Size (bytes): " << data << std::endl;
-        std::cout << std::dec << "Ops/sec: " << iops << "\tEffective Bandwidth(GiB/s): " << bandwidth << std::endl;
+        uint64_t physical_completed_ios = completed_ios;
         h_pc->print_reset_stats();
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
@@ -1357,40 +1632,31 @@ int main(int argc, char** argv) {
             uint64_t submit_batch_delta;
             uint64_t submit_batch_request_delta;
 
-            if (remote_async_enabled) {
-                const auto counter_deadline =
-                    std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                do {
-                    remote_service->snapshot_counts(&worker_submitted_after,
-                                                    &worker_completed_after);
-                    cpu_submitted_delta = 0;
-                    cpu_completed_delta = 0;
-                    for (size_t worker = 0; worker < worker_submitted_after.size(); ++worker) {
-                        cpu_submitted_delta +=
-                            worker_submitted_after[worker] - worker_submitted_before[worker];
-                        cpu_completed_delta +=
-                            worker_completed_after[worker] - worker_completed_before[worker];
-                    }
-                    if (cpu_submitted_delta == target_ops &&
-                        cpu_completed_delta == target_ops) {
-                        break;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                } while (std::chrono::steady_clock::now() < counter_deadline);
-            } else {
+            const auto counter_deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            do {
                 remote_service->snapshot_counts(&worker_submitted_after,
                                                 &worker_completed_after);
-            }
+                cpu_submitted_delta = 0;
+                cpu_completed_delta = 0;
+                for (size_t worker = 0; worker < worker_submitted_after.size(); ++worker) {
+                    cpu_submitted_delta +=
+                        worker_submitted_after[worker] - worker_submitted_before[worker];
+                    cpu_completed_delta +=
+                        worker_completed_after[worker] - worker_completed_before[worker];
+                }
+                if (cpu_submitted_delta == target_ops &&
+                    cpu_completed_delta == target_ops) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < counter_deadline);
             remote_debug_after = h_pc->snapshot_remote_debug_counters();
             bridge_debug_after = remote_service->snapshot_bridge_debug_counters();
 
             for (size_t worker = 0; worker < worker_submitted_after.size(); ++worker) {
                 uint64_t submitted_delta = worker_submitted_after[worker] - worker_submitted_before[worker];
                 uint64_t completed_delta = worker_completed_after[worker] - worker_completed_before[worker];
-                if (!remote_async_enabled) {
-                    cpu_submitted_delta += submitted_delta;
-                    cpu_completed_delta += completed_delta;
-                }
                 if (submitted_delta != 0 || completed_delta != 0) {
                     active_workers++;
                 }
@@ -1411,15 +1677,15 @@ int main(int argc, char** argv) {
                       << " cpu_submitted=" << cpu_submitted_delta
                       << " cpu_completed=" << cpu_completed_delta
                       << std::endl;
-            if (remote_async_enabled &&
-                (gpu_issue_delta != target_ops ||
-                 gpu_issue_delta != submitted_ios ||
-                 cpu_submitted_delta != target_ops ||
-                 cpu_completed_delta != target_ops)) {
+            if (gpu_issue_delta != target_ops ||
+                cpu_submitted_delta != target_ops ||
+                cpu_completed_delta != target_ops ||
+                (remote_async_enabled && gpu_issue_delta != submitted_ios)) {
                 throw error(
-                    "remote async count mismatch: GPU and CPU/SPDK business I/O "
+                    "remote count mismatch: GPU and CPU/SPDK business I/O "
                     "counts must all equal target_ops");
             }
+            physical_completed_ios = cpu_completed_delta;
             if (remote_async_enabled && !remote_mpsc_request_ring &&
                 remote_warp_batch_submit &&
                 (submit_batch_delta == 0 ||
@@ -1498,6 +1764,27 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        const uint64_t physical_completed_bytes = physical_completed_ios * page_size;
+        const double elapsed_seconds = elapsed / 1000000.0;
+        const double physical_iops =
+            static_cast<double>(physical_completed_ios) / elapsed_seconds;
+        const double physical_bandwidth =
+            static_cast<double>(physical_completed_bytes) / elapsed_seconds /
+            static_cast<double>(1024ULL * 1024ULL * 1024ULL);
+        std::cout << std::dec << "Elapsed Time: " << elapsed
+                  << "\tExpected Ops: " << target_ops
+                  << "\tCompleted Ops: " << physical_completed_ios
+                  << "\tData Size (bytes): " << physical_completed_bytes << std::endl;
+        std::cout << std::dec << "Ops/sec: " << physical_iops
+                  << "\tEffective Bandwidth(GiB/s): " << physical_bandwidth << std::endl;
+        std::cout << std::setprecision(12) << "physical metrics"
+                  << " metric_scope=end_to_end_logical"
+                  << " elapsed_seconds=" << elapsed_seconds
+                  << " completed_ios=" << physical_completed_ios
+                  << " completed_bytes=" << physical_completed_bytes
+                  << " iops=" << physical_iops
+                  << " bandwidth_gib_s=" << physical_bandwidth
+                  << std::endl;
         //std::cout << std::dec << ctrls[0]->ns.lba_data_size << std::endl;
 
         //std::ofstream ofile("../data", std::ios::binary | std::ios::trunc);

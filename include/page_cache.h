@@ -5073,9 +5073,21 @@ struct array_d_t {
             page_ = &r_->pages[page];
 
 
-            ret = (void*)r_->get_cache_page_addr(base_master);
-            start = r_->n_elems_per_page * page;
-            end = start +r_->n_elems_per_page;// * (page+1);
+            /* A range may begin in the middle of its first backing page.
+             * In BFS this is the 16-byte .dst header.  bam_ptr indexes are
+             * logical edge indexes, so translate the physical cache-page
+             * origin back into that logical coordinate system. */
+            const uint64_t header_elems = r_->page_start_offset / sizeof(T);
+            const uint64_t base = r_->get_cache_page_addr(base_master);
+            if (page == 0) {
+                ret = (void*)(base + r_->page_start_offset);
+                start = r_->index_start;
+                end = start + r_->n_elems_per_page - header_elems;
+            } else {
+                ret = (void*)base;
+                start = r_->index_start + page * r_->n_elems_per_page - header_elems;
+                end = start + r_->n_elems_per_page;
+            }
             //ret.page = page;
 
         }
@@ -5108,9 +5120,19 @@ struct array_d_t {
             page_ = &r_->pages[page];
 
 
-            ret = (void*)r_->get_cache_page_addr(base_master);
-            start = r_->n_elems_per_page * page;
-            end = start +r_->n_elems_per_page;// * (page+1);
+            /* See acquire_page_ above: account for a non-page-aligned
+             * backing-file payload (the .dst header is 16 bytes). */
+            const uint64_t header_elems = r_->page_start_offset / sizeof(T);
+            const uint64_t base = r_->get_cache_page_addr(base_master);
+            if (page == 0) {
+                ret = (void*)(base + r_->page_start_offset);
+                start = r_->index_start;
+                end = start + r_->n_elems_per_page - header_elems;
+            } else {
+                ret = (void*)base;
+                start = r_->index_start + page * r_->n_elems_per_page - header_elems;
+                end = start + r_->n_elems_per_page;
+            }
             //ret.page = page;
             __syncwarp(mask);
         }

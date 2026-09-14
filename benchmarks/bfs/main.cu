@@ -199,6 +199,13 @@ typedef enum {
 enum FrontierWindowMode : uint32_t {
     FRONTIER_WINDOW_SYNC = 1,
     FRONTIER_WINDOW_ASYNC = 2,
+    /* Explicit one-page-at-a-time control.  Unlike SYNC, it uses the
+     * historical blocking page acquire path and carries no request token. */
+    FRONTIER_WINDOW_BLOCKING = 3,
+    /* Page-aware control that keeps the window-kernel task executor but
+     * reads edges through legacy bam_ptr.  It isolates executor organization
+     * from tokenized page acquisition. */
+    FRONTIER_WINDOW_POINTER_CONTROL = 4,
 };
 
 static constexpr uint32_t kFrontierWindowThreads = 128;
@@ -417,14 +424,16 @@ void kernel_frontier_baseline(unsigned int *label, const unsigned int level, con
 __global__ __launch_bounds__(128,16)
 void kernel_frontier_coalesce(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
                                 const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+                                const uint32_t *curr_frontier, uint32_t *next_frontier,
+                                const uint64_t worker_warps) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
-    if (warpIdx < curr_frontier_size) {
-        const uint32_t nid = curr_frontier[warpIdx];
+    if (warpIdx < worker_warps) {
+      for (uint64_t task = warpIdx; task < curr_frontier_size; task += worker_warps) {
+        const uint32_t nid = curr_frontier[task];
         const uint64_t start = vertexList[nid];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
         const uint64_t end = vertexList[nid+1];
@@ -455,6 +464,7 @@ void kernel_frontier_coalesce(unsigned int *label, const unsigned int level, con
                 }
             }
         }
+      }
     }
 
 
@@ -560,15 +570,17 @@ void kernel_frontier_coalesce_pc(unsigned int *label, const unsigned int level, 
 __global__ __launch_bounds__(128,16)
 void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
                                 const uint64_t *vertexList, array_d_t<uint64_t>* da, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+                                const uint32_t *curr_frontier, uint32_t *next_frontier,
+                                const uint64_t worker_warps) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
-    if (warpIdx < curr_frontier_size) {
+    if (warpIdx < worker_warps) {
         bam_ptr<uint64_t> ptr(da);
-        const uint32_t nid = curr_frontier[warpIdx];
+      for (uint64_t task = warpIdx; task < curr_frontier_size; task += worker_warps) {
+        const uint32_t nid = curr_frontier[task];
         const uint64_t start = vertexList[nid];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
         const uint64_t end = vertexList[nid+1];
@@ -598,12 +610,14 @@ void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int lev
                 }
             }
         }
+      }
     }
 }
 
 struct BfsFrontierTaskPayload {
     uint32_t vertex;
     uint32_t queue_hint;
+    uint32_t cache_slot;
     uint64_t current_edge;
     uint64_t edge_end;
     uint64_t page_edge_end;
@@ -611,11 +625,12 @@ struct BfsFrontierTaskPayload {
 };
 
 /*
- * The sync and async experiments deliberately share this kernel.  Both use
- * the same frontier assignment, page acquire/poll/release path, and neighbor
- * expansion.  Sync supplies window=1 and keeps polling that task in place;
- * async supplies a larger fixed window, allowing the scan to select another
- * READY task while one or more pages are PENDING.
+ * Pointer-control, blocking, single-task continuation, and multi-task
+ * continuation modes share frontier assignment and neighbor expansion.
+ * POINTER_CONTROL retains bam_ptr edge loads while using this page-aware task
+ * executor. BLOCKING calls acquire_page and releases after each scanned page.
+ * SYNC uses one tokenized task and polls it in place. ASYNC uses a larger
+ * window and can execute another READY task while a page is PENDING.
  */
 __global__ __launch_bounds__(kFrontierWindowThreads)
 void kernel_frontier_window_pc(unsigned int* label,
@@ -644,8 +659,9 @@ void kernel_frontier_window_pc(unsigned int* label,
         static_cast<uint64_t>(blockIdx.x) *
             kFrontierWindowWarpsPerBlock + local_warp;
     const uint32_t effective_window =
-        mode == FRONTIER_WINDOW_SYNC ? 1u : window;
+        mode == FRONTIER_WINDOW_ASYNC ? window : 1u;
     range_d_t<uint64_t>* range = &edge_array->d_ranges[0];
+    bam_ptr<uint64_t> legacy_ptr(edge_array);
 
     if (warp_id >= worker_warps) {
         return;
@@ -715,9 +731,18 @@ void kernel_frontier_window_pc(unsigned int* label,
 
                     task->payload.logical_page = logical_page;
                     task->payload.page_edge_end = current_edge + page_edges;
-                    if (task->token.pin_held) {
-                        status = range->poll_page_read_async(
-                            &task->token, 8, &cache_slot);
+                    if (mode == FRONTIER_WINDOW_POINTER_CONTROL) {
+                        /* No explicit page request: retain legacy bam_ptr
+                         * miss behavior while preserving the task executor. */
+                        status = PAGE_CACHE_READ_READY;
+                    } else if (mode == FRONTIER_WINDOW_BLOCKING) {
+                        task->payload.cache_slot = static_cast<uint32_t>(
+                            range->acquire_page(logical_page, 1, false, 0,
+                                                task->payload.queue_hint));
+                        status = PAGE_CACHE_READ_READY;
+                    } else if (task->token.pin_held) {
+                        status = range->poll_page_read_async(&task->token,
+                                                             8, &cache_slot);
                     } else {
                         status = range->try_acquire_page_async(
                             logical_page,
@@ -797,8 +822,13 @@ void kernel_frontier_window_pc(unsigned int* label,
         if (selected >= 0) {
             AsyncPageCacheTask<BfsFrontierTaskPayload>* task =
                 &tasks[local_warp][selected];
-            uint8_t* page = reinterpret_cast<uint8_t*>(
-                range->get_cache_page_addr(task->token.cache_slot));
+            uint8_t* page = nullptr;
+            if (mode != FRONTIER_WINDOW_POINTER_CONTROL) {
+                page = reinterpret_cast<uint8_t*>(
+                    range->get_cache_page_addr(
+                        mode == FRONTIER_WINDOW_BLOCKING ?
+                            task->payload.cache_slot : task->token.cache_slot));
+            }
             const uint64_t page_first_edge = task->payload.current_edge;
             const uint64_t page_edge_end = task->payload.page_edge_end;
             const uint64_t first_byte = range->get_subindex(page_first_edge);
@@ -810,10 +840,14 @@ void kernel_frontier_window_pc(unsigned int* label,
                 uint64_t neighbor = 0;
                 bool discovered = false;
                 if (edge < page_edge_end) {
-                    const uint64_t byte_offset = first_byte +
-                        (edge - page_first_edge) * sizeof(uint64_t);
-                    neighbor = *reinterpret_cast<const uint64_t*>(
-                        page + byte_offset);
+                    if (mode == FRONTIER_WINDOW_POINTER_CONTROL) {
+                        neighbor = legacy_ptr[edge];
+                    } else {
+                        const uint64_t byte_offset = first_byte +
+                            (edge - page_first_edge) * sizeof(uint64_t);
+                        neighbor = *reinterpret_cast<const uint64_t*>(
+                            page + byte_offset);
+                    }
                 }
                 if (edge < page_edge_end && neighbor < vertex_count) {
                     discovered = atomicCAS(label + neighbor,
@@ -841,7 +875,13 @@ void kernel_frontier_window_pc(unsigned int* label,
             __syncwarp();
 
             if (lane == 0) {
-                range->release_page_async(&task->token);
+                if (mode == FRONTIER_WINDOW_POINTER_CONTROL) {
+                    /* bam_ptr owns its implicit cache reference lifecycle. */
+                } else if (mode == FRONTIER_WINDOW_BLOCKING) {
+                    range->release_page(task->payload.logical_page);
+                } else {
+                    range->release_page_async(&task->token);
+                }
                 task->payload.current_edge = task->payload.page_edge_end;
                 if (task->payload.current_edge >= task->payload.edge_end) {
                     reset_async_page_cache_task(task);
@@ -1626,13 +1666,13 @@ int main(int argc, char *argv[]) {
          }
 
          type = (impl_type) settings.type;
-         if (settings.executionMode > FRONTIER_WINDOW_ASYNC) {
-             throw error("execution_mode must be 0 (legacy), 1 (sync), or 2 (async)");
+         if (settings.executionMode > FRONTIER_WINDOW_POINTER_CONTROL) {
+             throw error("execution_mode must be 0 (legacy), 1 (single-task continuation), 2 (multi-task async), 3 (explicit blocking page), or 4 (page-aware bam_ptr control)");
          }
          if (settings.executionMode != 0) {
              type = FRONTIER_WINDOW_PC;
          } else if (type == FRONTIER_WINDOW_PC) {
-             throw error("impl_type=28 requires execution_mode=1 (sync) or 2 (async)");
+             throw error("impl_type=28 requires execution_mode=1 (single-task), 2 (async), 3 (page-blocking), or 4 (page-aware bam_ptr control)");
          }
          mem = (mem_type) settings.memalloc; 
 
@@ -2073,18 +2113,29 @@ int main(int argc, char *argv[]) {
              cuda_err_chk(cudaMalloc(&async_stats_d,
                                      sizeof(AsyncPageCacheStats)));
              std::cout << "frontier_window_config: mode="
-                       << (settings.executionMode == FRONTIER_WINDOW_SYNC ?
-                           "sync" : "async")
+                       << (settings.executionMode == FRONTIER_WINDOW_POINTER_CONTROL ?
+                           "page_aware_ptr" :
+                           (settings.executionMode == FRONTIER_WINDOW_BLOCKING ?
+                            "page_blocking" :
+                            (settings.executionMode == FRONTIER_WINDOW_SYNC ?
+                             "single_task" : "async_window")))
                        << " window="
-                       << (settings.executionMode == FRONTIER_WINDOW_SYNC ?
-                           1 : settings.asyncPageCacheWindow)
+                       << (settings.executionMode == FRONTIER_WINDOW_ASYNC ?
+                           settings.asyncPageCacheWindow : 1)
                        << " block_threads=" << numthreads
                        << " configured_worker_warps="
                        << settings.frontierWorkerWarps
                        << std::endl;
          } else if (type == FRONTIER_COALESCE_PTR_PC) {
              std::cout << "frontier_window_config: mode=legacy_bam_ptr"
-                       << " block_threads=" << numthreads << std::endl;
+                       << " block_threads=" << numthreads
+                       << " configured_worker_warps=" << settings.frontierWorkerWarps
+                       << std::endl;
+         } else if (type == FRONTIER_COALESCE) {
+             std::cout << "frontier_window_config: mode=gpu_resident"
+                       << " block_threads=" << numthreads
+                       << " configured_worker_warps=" << settings.frontierWorkerWarps
+                       << std::endl;
          }
          const double backend_init_ms = duration<double, std::milli>(
              high_resolution_clock::now() - backend_init_start).count();
@@ -2298,14 +2349,19 @@ int main(int argc, char *argv[]) {
                          // kernel_frontier_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count,
                          //       const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long *changed,
                          //                          const uint32_t *curr_frontier, uint32_t *next_frontier)
-                         numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
+                     {
+                         const uint64_t worker_warps = std::min(
+                             active, static_cast<uint64_t>(settings.frontierWorkerWarps));
+                         numblocks = (worker_warps + kFrontierWindowWarpsPerBlock - 1) /
+                                     kFrontierWindowWarpsPerBlock;
                          assert(numblocks <= 0xFFFFFFFF);
                          //printf("numblocks: %llu\n", numblocks);
-                         kernel_frontier_coalesce<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, edgeList_d, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
+                         kernel_frontier_coalesce<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, edgeList_d, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d, worker_warps);
                          tmp_front = curr_frontier_d;
                          curr_frontier_d = next_frontier_d;
                          next_frontier_d = tmp_front;
                          break;
+                     }
                      case FRONTIER_BASELINE_PC:
                           // kernel_frontier_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count,
                           //       const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long *changed,
@@ -2330,22 +2386,27 @@ int main(int argc, char *argv[]) {
                          next_frontier_d = tmp_front;
                          break;
                      case FRONTIER_COALESCE_PTR_PC:
-                         numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
+                     {
+                         const uint64_t worker_warps = std::min(
+                             active, static_cast<uint64_t>(settings.frontierWorkerWarps));
+                         numblocks = (worker_warps + kFrontierWindowWarpsPerBlock - 1) /
+                                     kFrontierWindowWarpsPerBlock;
                          assert(numblocks <= 0xFFFFFFFF);
                          //printf("numblocks: %llu\t", numblocks);
-                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
+                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d, worker_warps);
                          tmp_front = curr_frontier_d;
                          curr_frontier_d = next_frontier_d;
                          next_frontier_d = tmp_front;
                          break;
+                     }
                      case FRONTIER_WINDOW_PC:
                      {
                          const FrontierWindowMode window_mode =
                              static_cast<FrontierWindowMode>(
                                  settings.executionMode);
                          const uint32_t window =
-                             window_mode == FRONTIER_WINDOW_SYNC ? 1u :
-                             settings.asyncPageCacheWindow;
+                             window_mode == FRONTIER_WINDOW_ASYNC ?
+                             settings.asyncPageCacheWindow : 1u;
                          const uint64_t worker_warps = std::min(
                              active,
                              static_cast<uint64_t>(
@@ -2460,6 +2521,13 @@ int main(int argc, char *argv[]) {
 #ifdef BAM_ENABLE_NVMF_REMOTE
              uint64_t remote_page_reads = 0;
              uint64_t remote_payload_bytes = 0;
+             uint64_t remote_try_finish_pending = 0;
+             uint64_t remote_retry_eagain = 0;
+             uint64_t remote_submit_lock_eagain = 0;
+             uint64_t remote_request_ring_full_eagain = 0;
+             uint64_t remote_completion_status_eagain = 0;
+             uint64_t remote_worker_completed_min = 0;
+             uint64_t remote_worker_completed_max = 0;
              if (remote_service) {
                  remote_service->snapshot_counts(&remote_submitted_after,
                                                   &remote_completed_after);
@@ -2474,22 +2542,63 @@ int main(int argc, char *argv[]) {
                                         remote_completed_before[worker];
                  }
                  remote_payload_bytes = completed_reads * pc_page_size;
+                 remote_try_finish_pending =
+                     remote_debug_after.try_finish_pending_count -
+                     remote_debug_before.try_finish_pending_count;
+                 remote_retry_eagain = remote_debug_after.retry_eagain_count -
+                     remote_debug_before.retry_eagain_count;
+                 remote_submit_lock_eagain =
+                     remote_debug_after.submit_lock_eagain_count -
+                     remote_debug_before.submit_lock_eagain_count;
+                 remote_request_ring_full_eagain =
+                     remote_debug_after.request_ring_full_eagain_count -
+                     remote_debug_before.request_ring_full_eagain_count;
+                 remote_completion_status_eagain =
+                     remote_debug_after.completion_status_eagain_count -
+                     remote_debug_before.completion_status_eagain_count;
+                 if (!remote_completed_after.empty()) {
+                     bool have_worker = false;
+                     for (size_t worker = 0;
+                          worker < remote_completed_after.size(); ++worker) {
+                         const uint64_t completed =
+                             remote_completed_after[worker] -
+                             remote_completed_before[worker];
+                         if (!have_worker || completed < remote_worker_completed_min) {
+                             remote_worker_completed_min = completed;
+                         }
+                         if (!have_worker || completed > remote_worker_completed_max) {
+                             remote_worker_completed_max = completed;
+                         }
+                         have_worker = true;
+                     }
+                 }
              }
 #else
              const uint64_t remote_page_reads = 0;
              const uint64_t remote_payload_bytes = 0;
+             const uint64_t remote_try_finish_pending = 0;
+             const uint64_t remote_retry_eagain = 0;
+             const uint64_t remote_submit_lock_eagain = 0;
+             const uint64_t remote_request_ring_full_eagain = 0;
+             const uint64_t remote_completion_status_eagain = 0;
+             const uint64_t remote_worker_completed_min = 0;
+             const uint64_t remote_worker_completed_max = 0;
 #endif
              std::cout << "BFS Metrics:"
                        << " frontier_mode="
                        << (type == FRONTIER_WINDOW_PC ?
-                           (settings.executionMode == FRONTIER_WINDOW_SYNC ?
-                               "sync" : "async") :
+                           (settings.executionMode == FRONTIER_WINDOW_POINTER_CONTROL ?
+                               "page_aware_ptr" :
+                               (settings.executionMode == FRONTIER_WINDOW_BLOCKING ?
+                                "page_blocking" :
+                                (settings.executionMode == FRONTIER_WINDOW_SYNC ?
+                                 "single_task" : "async_window"))) :
                            (type == FRONTIER_COALESCE_PTR_PC ?
                                "legacy_bam_ptr" : "other"))
                        << " frontier_window="
                        << (type == FRONTIER_WINDOW_PC ?
-                           (settings.executionMode == FRONTIER_WINDOW_SYNC ?
-                               1 : settings.asyncPageCacheWindow) : 0)
+                           (settings.executionMode == FRONTIER_WINDOW_ASYNC ?
+                               settings.asyncPageCacheWindow : 1) : 0)
                        << " configured_worker_warps="
                        << (type == FRONTIER_WINDOW_PC ?
                            settings.frontierWorkerWarps : 0)
@@ -2500,6 +2609,19 @@ int main(int argc, char *argv[]) {
                        << " levels=" << iter
                        << " remote_page_reads=" << remote_page_reads
                        << " remote_payload_bytes=" << remote_payload_bytes
+                       << " remote_try_finish_pending="
+                       << remote_try_finish_pending
+                       << " remote_retry_eagain=" << remote_retry_eagain
+                       << " remote_submit_lock_eagain="
+                       << remote_submit_lock_eagain
+                       << " remote_request_ring_full_eagain="
+                       << remote_request_ring_full_eagain
+                       << " remote_completion_status_eagain="
+                       << remote_completion_status_eagain
+                       << " remote_worker_completed_min="
+                       << remote_worker_completed_min
+                       << " remote_worker_completed_max="
+                       << remote_worker_completed_max
                        << " cache_logical_accesses="
                        << range_stats.logical_accesses
                        << " cache_hits=" << range_stats.hit_accesses

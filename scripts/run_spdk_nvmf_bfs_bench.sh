@@ -23,7 +23,7 @@ if [[ ! -x "${BINARY}" ]]; then
   exit 1
 fi
 if [[ "${MODE}" == all ]]; then
-  for selected_mode in blocking sync async; do
+  for selected_mode in blocking pointer_control page_blocking sync async; do
     echo "========== BFS mode=${selected_mode} =========="
     MODE="${selected_mode}" "${BASH_SOURCE[0]}"
   done
@@ -54,13 +54,13 @@ run_one() {
 
   local common=(-f "${graph}" --src "${source}" --repeat "${REPEAT}"
     --gpu "${GPU}" --threads 128 -p "${PAGE_SIZE}"
-    --maxPCSize "${CACHE_BYTES}" --verify "${verify}")
+    --maxPCSize "${CACHE_BYTES}" --verify "${verify}"
+    --frontier_worker_warps "${WORKER_WARPS}")
   case "${MODE}" in
     async)
       BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" "${common[@]}" --loffset "${offset}" \
         --memalloc 6 --impl_type 28 --execution_mode 2 \
         --async_page_cache_window "${WINDOW}" --remote_trid "${TRID}" \
-        --frontier_worker_warps "${WORKER_WARPS}" \
         --remote_nsid "${REMOTE_NSID:-1}" --remote_workers "${WORKERS}" \
         --remote_queue_depth "${REMOTE_QUEUE_DEPTH:-256}" \
         --remote_queue_requests "${REMOTE_QUEUE_REQUESTS:-512}" \
@@ -76,7 +76,36 @@ run_one() {
       BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" "${common[@]}" --loffset "${offset}" \
         --memalloc 6 --impl_type 28 --execution_mode 1 \
         --async_page_cache_window 1 --remote_trid "${TRID}" \
-        --frontier_worker_warps "${WORKER_WARPS}" \
+        --remote_nsid "${REMOTE_NSID:-1}" --remote_workers "${WORKERS}" \
+        --remote_queue_depth "${REMOTE_QUEUE_DEPTH:-256}" \
+        --remote_queue_requests "${REMOTE_QUEUE_REQUESTS:-512}" \
+        --remote_max_outstanding "${REMOTE_MAX_OUTSTANDING:-32}" \
+        --remote_ring_depth "${REMOTE_RING_DEPTH:-1024}" \
+        --remote_submit_batch "${REMOTE_SUBMIT_BATCH:-32}" \
+        --remote_completion_batch "${REMOTE_COMPLETION_BATCH:-32}" \
+        --spdk_shm_id "${SPDK_SHM_ID:--1}" \
+        --spdk_mem_mb "${SPDK_MEM_MB:-0}" \
+        --spdk_single_seg "${SPDK_SINGLE_SEG:-false}"
+      ;;
+    pointer_control)
+      BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" "${common[@]}" --loffset "${offset}" \
+        --memalloc 6 --impl_type 28 --execution_mode 4 \
+        --async_page_cache_window 1 --remote_trid "${TRID}" \
+        --remote_nsid "${REMOTE_NSID:-1}" --remote_workers "${WORKERS}" \
+        --remote_queue_depth "${REMOTE_QUEUE_DEPTH:-256}" \
+        --remote_queue_requests "${REMOTE_QUEUE_REQUESTS:-512}" \
+        --remote_max_outstanding "${REMOTE_MAX_OUTSTANDING:-32}" \
+        --remote_ring_depth "${REMOTE_RING_DEPTH:-1024}" \
+        --remote_submit_batch "${REMOTE_SUBMIT_BATCH:-32}" \
+        --remote_completion_batch "${REMOTE_COMPLETION_BATCH:-32}" \
+        --spdk_shm_id "${SPDK_SHM_ID:--1}" \
+        --spdk_mem_mb "${SPDK_MEM_MB:-0}" \
+        --spdk_single_seg "${SPDK_SINGLE_SEG:-false}"
+      ;;
+    page_blocking)
+      BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" "${common[@]}" --loffset "${offset}" \
+        --memalloc 6 --impl_type 28 --execution_mode 3 \
+        --async_page_cache_window 1 --remote_trid "${TRID}" \
         --remote_nsid "${REMOTE_NSID:-1}" --remote_workers "${WORKERS}" \
         --remote_queue_depth "${REMOTE_QUEUE_DEPTH:-256}" \
         --remote_queue_requests "${REMOTE_QUEUE_REQUESTS:-512}" \
@@ -108,7 +137,7 @@ run_one() {
       "${BINARY}" "${common[@]}" --memalloc 0 --impl_type 7 \
         --execution_mode 0 --async_page_cache_window 0
       ;;
-    *) echo "MODE must be async, sync, blocking, or gpu"; return 1 ;;
+    *) echo "MODE must be async, sync, pointer_control, page_blocking, blocking, or gpu"; return 1 ;;
   esac
 }
 

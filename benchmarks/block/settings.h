@@ -50,12 +50,17 @@ struct Settings
     size_t pageSize;
     uint64_t datasetPages;
     uint64_t totalBytes;
+    uint64_t randomSeed;
+    const char* latencyOutput;
     bool random;
     uint64_t accessType;
     uint64_t ratio;
     uint64_t ssdtype;
     const char*     input;
     const char*     remoteTrid;
+    const char*     expectedRemoteNqn;
+    const char*     forbiddenRemoteNqn;
+    bool            allowDestructiveWrite;
     uint32_t        remoteNsid;
     uint32_t        remoteWorkerCount;
     uint32_t        remoteQueueDepth;
@@ -407,6 +412,8 @@ void Settings::parseArguments(int argc, char** argv)
         {'q', OptionPtr(new Range(numQueues, 1, 65536, "num_queues", "number of queues per controller", "1"))},
         {'e', OptionPtr(new Range(datasetPages, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "dataset_pages", "number of page-sized positions in the backing dataset", "2097152"))},
         {'z', OptionPtr(new Range(totalBytes, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "total_bytes", "required total logical bytes to transfer", "required"))},
+        {'y', OptionPtr(new Option<uint64_t>(randomSeed, "seed", "random_seed", "fixed seed used to generate the unique random permutation", "1"))},
+        {'L', OptionPtr(new Option<const char*>(latencyOutput, "path", "latency_output", "optional output file containing one latency_ns sample per line"))},
         {'r', OptionPtr(new Option<bool>(random, "bool", "random", "if true the random access benchmark runs, if false the sequential access benchmark runs", "true"))},
         //{'o', OptionPtr(new Option<const char*>(output, "path", "output", "output read data to file"))},
         //{'s', OptionPtr(new Option<uint64_t>(startBlock, "offset", "offset", "number of blocks to offset", "0"))},
@@ -414,6 +421,9 @@ void Settings::parseArguments(int argc, char** argv)
         {'o', OptionPtr(new Range(accessType, 0, 3, "access_type", "type of access to make: 0->read, 1->write, 2->mixed", "0"))},
         {'s', OptionPtr(new Range(ratio, 0, 100, "ratio", "ratio split for % of mixed accesses that are read", "100"))},
         {'R', OptionPtr(new Option<const char*>(remoteTrid, "trid", "remote_trid", "NVMe-oF transport id string"))},
+        {'E', OptionPtr(new Option<const char*>(expectedRemoteNqn, "nqn", "expected_remote_nqn", "required subnqn for namespace identity validation"))},
+        {'F', OptionPtr(new Option<const char*>(forbiddenRemoteNqn, "nqn", "forbidden_remote_nqn", "subnqn that must not match the remote target (for example the graph namespace)"))},
+        {'A', OptionPtr(new Option<bool>(allowDestructiveWrite, "bool", "allow_destructive_write", "explicitly permit writes to the remote namespace", "false"))},
         {'N', OptionPtr(new Option<uint32_t>(remoteNsid, "identifier", "remote_nsid", "remote namespace id", "0"))},
         {'W', OptionPtr(new Option<uint32_t>(remoteWorkerCount, "count", "remote_workers", "number of remote SPDK workers/qpairs", "4"))},
         {'D', OptionPtr(new Option<uint32_t>(remoteQueueDepth, "count", "remote_queue_depth", "SPDK NVMe-oF I/O QPair queue depth", "256"))},
@@ -518,12 +528,17 @@ Settings::Settings()
     pageSize = 4096;
     datasetPages = 2097152;
     totalBytes = 0;
+    randomSeed = 1;
+    latencyOutput = nullptr;
     random = true;
     accessType = READ;
     ratio = 100;
     input = nullptr;
     ssdtype =0;
     remoteTrid = nullptr;
+    expectedRemoteNqn = nullptr;
+    forbiddenRemoteNqn = nullptr;
+    allowDestructiveWrite = false;
     remoteNsid = 0;
     remoteWorkerCount = 4;
     remoteQueueDepth = 256;
