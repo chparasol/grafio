@@ -39,6 +39,9 @@ struct Settings
     uint32_t        nvmNamespace;
     bool            doubleBuffered;
     uint64_t        scanBytes;
+    uint64_t        warmupBytes;
+    uint64_t        warmupSeed;
+    uint64_t        measurementSeed;
     uint64_t        cacheBytes;
     uint64_t        datasetBytes;
     size_t          startBlock;
@@ -394,6 +397,9 @@ void Settings::parseArguments(int argc, char** argv)
 {
     enum : int {
         OPT_SCAN_BYTES = 1000,
+        OPT_WARMUP_BYTES,
+        OPT_WARMUP_SEED,
+        OPT_MEASUREMENT_SEED,
         OPT_CACHE_BYTES,
         OPT_DATASET_BYTES,
         OPT_REMOTE_MAX_OUTSTANDING,
@@ -416,7 +422,10 @@ void Settings::parseArguments(int argc, char** argv)
         //{'i', OptionPtr(new Option<uint32_t>(nvmNamespace, "identifier", "namespace", "NVM namespace identifier", "1"))},
         //{'B', OptionPtr(new Option<bool>(doubleBuffered, "bool", "double-buffer", "double buffer disk reads", "false"))},
         //{'r', OptionPtr(new Option<bool>(stats, "bool", "stats", "print statistics", "false"))},
-        {OPT_SCAN_BYTES, OptionPtr(new Range(scanBytes, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "scan_bytes", "logical bytes processed per iteration", "8192"))},
+        {OPT_SCAN_BYTES, OptionPtr(new Range(scanBytes, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "scan_bytes", "logical bytes processed during the measured phase", "8192"))},
+        {OPT_WARMUP_BYTES, OptionPtr(new Range(warmupBytes, 0, (uint64_t)std::numeric_limits<uint64_t>::max, "warmup_bytes", "logical bytes processed before measurement; 0 disables warm-up", "0"))},
+        {OPT_WARMUP_SEED, OptionPtr(new Option<uint64_t>(warmupSeed, "uint64_t", "warmup_seed", "random-trace seed for the warm-up phase", "0"))},
+        {OPT_MEASUREMENT_SEED, OptionPtr(new Option<uint64_t>(measurementSeed, "uint64_t", "measurement_seed", "random-trace seed for the measured phase", "1"))},
         {OPT_CACHE_BYTES, OptionPtr(new Range(cacheBytes, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "cache_bytes", "page-cache capacity in bytes", "4194304"))},
         {OPT_DATASET_BYTES, OptionPtr(new Range(datasetBytes, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "dataset_bytes", "backing dataset size in bytes", "17179869184"))},
         {'P', OptionPtr(new Range(pageSize, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "page_size", "size of page in cache", "4096"))},
@@ -524,6 +533,9 @@ Settings::Settings()
     nvmNamespace = 1;
     doubleBuffered = false;
     scanBytes = 8192;
+    warmupBytes = 0;
+    warmupSeed = 0;
+    measurementSeed = 1;
     cacheBytes = 4194304;
     datasetBytes = 17179869184ULL;
     startBlock = 0;

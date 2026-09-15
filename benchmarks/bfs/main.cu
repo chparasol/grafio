@@ -2626,6 +2626,7 @@ int main(int argc, char *argv[]) {
                        << range_stats.logical_accesses
                        << " cache_hits=" << range_stats.hit_accesses
                        << " cache_misses=" << range_stats.miss_accesses
+                       << " cache_fill_reads=" << range_stats.cache_fill_reads
                        << " cache_hit_ratio=" << cache_hit_ratio
                        << " async_submitted=" << async_stats.submitted
                        << " eviction_writebacks="

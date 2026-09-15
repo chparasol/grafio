@@ -526,6 +526,9 @@ int main(int argc, char** argv) {
         if (settings.scanBytes % page_size != 0) {
             throw error("scan_bytes must be an exact multiple of page_size");
         }
+        if (settings.warmupBytes % page_size != 0) {
+            throw error("warmup_bytes must be an exact multiple of page_size");
+        }
         if (settings.cacheBytes % page_size != 0) {
             throw error("cache_bytes must be an exact multiple of page_size");
         }
@@ -536,8 +539,11 @@ int main(int argc, char** argv) {
         const uint64_t n_pages = settings.cacheBytes / page_size;
         const uint64_t n_elems = settings.datasetBytes / sizeof(uint64_t);
         const uint64_t n_data_pages = settings.datasetBytes / page_size;
-        const uint64_t logical_page_read_ops = settings.scanBytes / page_size;
-        if (n_pages == 0 || n_data_pages == 0 || logical_page_read_ops == 0) {
+        const uint64_t measured_page_read_ops = settings.scanBytes / page_size;
+        const uint64_t warmup_page_read_ops = settings.warmupBytes / page_size;
+        const uint64_t max_page_read_ops = std::max(measured_page_read_ops,
+                                                    warmup_page_read_ops);
+        if (n_pages == 0 || n_data_pages == 0 || measured_page_read_ops == 0) {
             throw error("dataset_bytes, scan_bytes, and cache_bytes must each cover at least one page");
         }
         if (settings.asyncPageCacheWindow > kMaxAsyncPageCacheWindow) {
@@ -611,12 +617,14 @@ int main(int argc, char** argv) {
                   << "  Access: " << (settings.random ? "random_" : "sequential_")
                   << (settings.accessType == 0 ? "read" : "write") << std::endl
                   << "  Dataset Size (bytes): " << settings.datasetBytes << std::endl
-                  << "  Scan Size per Iteration (bytes): " << settings.scanBytes << std::endl
+                  << "  Warm-up Size (bytes): " << settings.warmupBytes << std::endl
+                  << "  Measurement Size (bytes): " << settings.scanBytes << std::endl
                   << "  Cache Size (bytes): " << settings.cacheBytes << std::endl
                   << "  Page Size (bytes): " << page_size << std::endl
                   << "  Dataset Pages: " << n_data_pages << std::endl
                   << "  Cache Pages: " << n_pages << std::endl
-                  << "  Page Access Ops per Iteration: " << logical_page_read_ops << std::endl
+                  << "  Warm-up Seed: " << settings.warmupSeed << std::endl
+                  << "  Measurement Seed: " << settings.measurementSeed << std::endl
                   << "  CUDA Warps: " << n_warps << std::endl
                   << "  Async Page-Cache Window: "
                   << settings.asyncPageCacheWindow << std::endl;
@@ -671,10 +679,10 @@ int main(int argc, char** argv) {
 
         uint64_t n_elems_per_page = page_size / sizeof(uint64_t);
         if (n_elems_per_page >
-            std::numeric_limits<uint64_t>::max() / logical_page_read_ops) {
+            std::numeric_limits<uint64_t>::max() / max_page_read_ops) {
             throw error("logical element-read count overflows uint64_t");
         }
-        if (page_size > std::numeric_limits<uint64_t>::max() / logical_page_read_ops) {
+        if (page_size > std::numeric_limits<uint64_t>::max() / max_page_read_ops) {
             throw error("logical byte count overflows uint64_t");
         }
         unsigned long long* d_req_count;
@@ -690,30 +698,37 @@ int main(int argc, char** argv) {
             if (n_data_pages == 0) {
                 throw error("random workload requires at least one complete data page");
             }
-            const uint64_t assignment_count = logical_page_read_ops;
+            const uint64_t assignment_count = max_page_read_ops;
             if (assignment_count > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
                 throw error("random assignment allocation is too large");
-            }
-
-            std::vector<uint64_t> assignment(assignment_count);
-            std::mt19937_64 random_engine(0);
-            std::uniform_int_distribution<uint64_t> page_distribution(0, n_data_pages - 1);
-            for (uint64_t i = 0; i < assignment_count; i++) {
-                assignment[i] = page_distribution(random_engine);
             }
 
             const size_t assignment_bytes =
                 static_cast<size_t>(assignment_count) * sizeof(uint64_t);
             cuda_err_chk(cudaMalloc(&d_assignment, assignment_bytes));
-            cuda_err_chk(cudaMemcpy(d_assignment,
-                                    assignment.data(),
-                                    assignment_bytes,
-                                    cudaMemcpyHostToDevice));
         }
         
         cudaStream_t workload_stream = 0;
 
-        for(uint64_t id=0; id<2;id++){
+        const uint64_t phase_count = settings.warmupBytes == 0 ? 1 : 2;
+        for(uint64_t id=0; id<phase_count;id++){
+        const bool is_warmup = settings.warmupBytes != 0 && id == 0;
+        const char* phase = is_warmup ? "warmup" : "measurement";
+        const uint64_t phase_bytes = is_warmup ? settings.warmupBytes : settings.scanBytes;
+        const uint64_t logical_page_read_ops = phase_bytes / page_size;
+        const uint64_t phase_seed = is_warmup ? settings.warmupSeed : settings.measurementSeed;
+
+        if (settings.random) {
+            std::vector<uint64_t> assignment(logical_page_read_ops);
+            std::mt19937_64 random_engine(phase_seed);
+            std::uniform_int_distribution<uint64_t> page_distribution(0, n_data_pages - 1);
+            for (uint64_t i = 0; i < logical_page_read_ops; i++) {
+                assignment[i] = page_distribution(random_engine);
+            }
+            cuda_err_chk(cudaMemcpy(d_assignment, assignment.data(),
+                                    static_cast<size_t>(logical_page_read_ops) * sizeof(uint64_t),
+                                    cudaMemcpyHostToDevice));
+        }
 
         array->reset_stats(workload_stream);
         cuda_err_chk(cudaMemsetAsync(d_req_count,
@@ -808,7 +823,8 @@ int main(int argc, char** argv) {
             static_cast<double>(logical_page_read_ops) / elapsed_seconds;
         const double logical_bandwidth_gib_s =
             static_cast<double>(data) / elapsed_seconds / (1024ULL * 1024ULL * 1024ULL);
-        std::cout << std::dec << "Iteration: " << id << std::endl;
+        std::cout << std::dec << "Phase: " << phase << " Iteration: " << id
+                  << " trace_seed=" << phase_seed << std::endl;
         std::cout << std::dec << "Elapsed Time: " << elapsed
                   << "\tPage " << (settings.accessType == 0 ? "Read" : "Write")
                   << " Ops: " << logical_page_read_ops
@@ -858,6 +874,15 @@ int main(int argc, char** argv) {
             }
             bridge_debug_after = remote_service->snapshot_bridge_debug_counters();
             remote_issue_delta = remote_debug_after.issue_count - remote_debug_before.issue_count;
+            uint64_t physical_remote_reads = 0;
+            for (size_t worker = 0; worker < worker_completed_after.size(); ++worker) {
+                physical_remote_reads += worker_completed_after[worker] -
+                    worker_completed_before[worker];
+            }
+            std::cout << "remote_metrics phase=" << phase
+                      << " physical_remote_reads=" << physical_remote_reads
+                      << " remote_bytes=" << physical_remote_reads * page_size
+                      << std::endl;
             for (size_t worker = 0; worker < worker_submitted_after.size(); ++worker) {
                 uint64_t submitted_delta = worker_submitted_after[worker] - worker_submitted_before[worker];
                 uint64_t completed_delta = worker_completed_after[worker] - worker_completed_before[worker];
