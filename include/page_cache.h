@@ -603,6 +603,12 @@ struct page_cache_d_t {
     /* BaM-NoF motivation profiling. These counters are disabled when null. */
     simt::atomic<uint64_t, simt::thread_scope_device>* legacy_submit_retry_cycles;
     simt::atomic<uint64_t, simt::thread_scope_device>* legacy_wait_poll_cycles;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_unique_page_fills;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_repeated_page_fills;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_cache_evictions;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_pending_polls;
+    simt::atomic<uint32_t, simt::thread_scope_device>* legacy_fill_bitmap;
+    uint64_t legacy_fill_bitmap_words;
     uint32_t remote_queue_lock_capacity;
     uint32_t remote_completion_slot_count;
     uint64_t remote_progress_watchdog_cycles;
@@ -4763,6 +4769,7 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
     //T ret;
     uint64_t read_state,st,st_new;
     uint64_t legacy_follower_wait_start = 0;
+    uint64_t legacy_local_pending_polls = 0;
     read_state = pages[index].state.fetch_add(count, simt::memory_order_acquire);
     do {
         st = (read_state >> (CNT_SHIFT+1)) & 0x03;
@@ -4777,6 +4784,13 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
                     simt::memory_order_relaxed);
                 legacy_follower_wait_start = 0;
             }
+            if (legacy_local_pending_polls != 0 &&
+                cache.legacy_pending_polls != nullptr) {
+                cache.legacy_pending_polls->fetch_add(
+                    legacy_local_pending_polls,
+                    simt::memory_order_relaxed);
+                legacy_local_pending_polls = 0;
+            }
             st_new = pages[index].state.fetch_or(BUSY, simt::memory_order_acquire);
             if ((st_new & BUSY) == 0) {
                 uint64_t st_new_st = (st_new >> (CNT_SHIFT+1)) & 0x03;
@@ -4790,6 +4804,23 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
                     //uint32_t ctrl = cache.ctrl_counter->fetch_add(1, simt::memory_order_relaxed) % (cache.n_ctrls);
                     uint64_t b_page = get_backing_page(index);
                     read_io_cnt.fetch_add(1, simt::memory_order_relaxed);
+                    if (cache.legacy_fill_bitmap != nullptr &&
+                        cache.legacy_fill_bitmap_words != 0) {
+                        const uint64_t word = index >> 5;
+                        if (word < cache.legacy_fill_bitmap_words) {
+                            const uint32_t mask = 1u << (index & 31u);
+                            const uint32_t old =
+                                cache.legacy_fill_bitmap[word].fetch_or(
+                                    mask, simt::memory_order_relaxed);
+                            if ((old & mask) == 0) {
+                                cache.legacy_unique_page_fills->fetch_add(
+                                    1, simt::memory_order_relaxed);
+                            } else {
+                                cache.legacy_repeated_page_fills->fetch_add(
+                                    1, simt::memory_order_relaxed);
+                            }
+                        }
+                    }
                     if (page_cache_uses_remote_ring(&cache)) {
                         uint32_t remote_queue = page_cache_remote_queue(&cache, queue);
                         int rc = page_cache_remote_issue_and_try_finish(&cache,
@@ -4853,6 +4884,12 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
                     clock64() - legacy_follower_wait_start,
                     simt::memory_order_relaxed);
             }
+            if (legacy_local_pending_polls != 0 &&
+                cache.legacy_pending_polls != nullptr) {
+                cache.legacy_pending_polls->fetch_add(
+                    legacy_local_pending_polls,
+                    simt::memory_order_relaxed);
+            }
             if (write && ((read_state & DIRTY) == 0))
                 pages[index].state.fetch_or(DIRTY, simt::memory_order_relaxed);
             //uint32_t page_trans = pages[index].offset.load(simt::memory_order_acquire);
@@ -4869,6 +4906,7 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
             break;
         case NV_B:
         case V_B:
+            ++legacy_local_pending_polls;
             if (legacy_follower_wait_start == 0) {
                 legacy_follower_wait_start = clock64();
             }
@@ -5723,6 +5761,10 @@ uint32_t page_cache_d_t::find_slot(uint64_t address, uint64_t range_id, const ui
                             }
 
                             fail = false;
+                            if (legacy_cache_evictions != nullptr) {
+                                legacy_cache_evictions->fetch_add(
+                                    1, simt::memory_order_relaxed);
+                            }
                             this->ranges[previous_range][previous_address].state.fetch_and(CNT_MASK, simt::memory_order_release);
                         }
                         else { 
