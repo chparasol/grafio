@@ -21,6 +21,7 @@ struct AsyncPageCacheStats {
     unsigned long long resumed;
     unsigned long long retries;
     unsigned long long duplicate_miss_joined;
+    unsigned long long pending_rounds;
     unsigned long long ready_while_pending;
     unsigned long long errors;
     unsigned int max_pending_per_warp;

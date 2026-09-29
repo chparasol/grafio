@@ -567,29 +567,44 @@ void kernel_frontier_coalesce_pc(unsigned int *label, const unsigned int level, 
 }
 
 
+struct LegacyBfsKernelProfile {
+    unsigned long long active_cycles;
+    unsigned long long useful_cycles;
+    unsigned long long access_cycles;
+    unsigned long long control_cycles;
+};
+
 __global__ __launch_bounds__(128,16)
 void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
                                 const uint64_t *vertexList, array_d_t<uint64_t>* da, const uint64_t curr_frontier_size, unsigned long long int *changed,
                                 const uint32_t *curr_frontier, uint32_t *next_frontier,
-                                const uint64_t worker_warps) {
+                                LegacyBfsKernelProfile* profile) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
-    if (warpIdx < worker_warps) {
-        bam_ptr<uint64_t> ptr(da);
-      for (uint64_t task = warpIdx; task < curr_frontier_size; task += worker_warps) {
-        const uint32_t nid = curr_frontier[task];
-        const uint64_t start = vertexList[nid];
-        const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[nid+1];
+    if (warpIdx < curr_frontier_size) {
+      const uint64_t active_start = clock64();
+      uint64_t useful_cycles = 0;
+      uint64_t access_cycles = 0;
+      uint64_t control_cycles = 0;
+      bam_ptr<uint64_t> ptr(da);
+      const uint64_t control_start = clock64();
+      const uint32_t nid = curr_frontier[warpIdx];
+      const uint64_t start = vertexList[nid];
+      const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
+      const uint64_t end = vertexList[nid+1];
+      control_cycles += clock64() - control_start;
 
 
         for (uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
                 //const EdgeT next = da->seq_read(i);
+                const uint64_t access_start = clock64();
                 const EdgeT next = ptr[i];
+                access_cycles += clock64() - access_start;
+                const uint64_t useful_start = clock64();
 
                 if(label[next] == MYINFINITY) {
                     uint32_t prev = atomicExch(label+next, level+1);
@@ -608,8 +623,22 @@ void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int lev
                     }
 
                 }
+                useful_cycles += clock64() - useful_start;
             }
         }
+      ptr.fini();
+      uint64_t active_cycles = clock64() - active_start;
+      for (uint32_t offset = 16; offset != 0; offset >>= 1) {
+          active_cycles += __shfl_down_sync(0xffffffffu, active_cycles, offset);
+          useful_cycles += __shfl_down_sync(0xffffffffu, useful_cycles, offset);
+          access_cycles += __shfl_down_sync(0xffffffffu, access_cycles, offset);
+          control_cycles += __shfl_down_sync(0xffffffffu, control_cycles, offset);
+      }
+      if (laneIdx == 0 && profile != nullptr) {
+          atomicAdd(&profile->active_cycles, active_cycles);
+          atomicAdd(&profile->useful_cycles, useful_cycles);
+          atomicAdd(&profile->access_cycles, access_cycles);
+          atomicAdd(&profile->control_cycles, control_cycles);
       }
     }
 }
@@ -808,8 +837,11 @@ void kernel_frontier_window_pc(unsigned int* label,
             }
 
             atomicMax(&stats->max_pending_per_warp, pending);
-            if (selected >= 0 && pending != 0) {
-                atomicAdd(&stats->ready_while_pending, 1ULL);
+            if (pending != 0) {
+                atomicAdd(&stats->pending_rounds, 1ULL);
+                if (selected >= 0) {
+                    atomicAdd(&stats->ready_while_pending, 1ULL);
+                }
             }
             selected_task[local_warp] = selected;
             keep_running[local_warp] =
@@ -2003,6 +2035,7 @@ int main(int argc, char *argv[]) {
          uint32_t* curr_frontier_d = nullptr;
          uint32_t* next_frontier_d = nullptr;
          AsyncPageCacheStats* async_stats_d = nullptr;
+         LegacyBfsKernelProfile* legacy_profile_d = nullptr;
          
          if (is_page_cache_impl(type)) {
             if (settings.ofileoffset >
@@ -2055,6 +2088,10 @@ int main(int argc, char *argv[]) {
                                         (uint64_t)64,
                                         ctrls,
                                         settings.remoteWorkerCount);
+            }
+            if (type != FRONTIER_COALESCE_PTR_PC) {
+                h_pc->pdt.legacy_submit_retry_cycles = nullptr;
+                h_pc->pdt.legacy_wait_poll_cycles = nullptr;
             }
             h_range = new range_t<uint64_t>((uint64_t)0,
                                             (uint64_t)edge_count,
@@ -2127,9 +2164,11 @@ int main(int argc, char *argv[]) {
                        << settings.frontierWorkerWarps
                        << std::endl;
          } else if (type == FRONTIER_COALESCE_PTR_PC) {
+             cuda_err_chk(cudaMalloc(&legacy_profile_d,
+                                     sizeof(LegacyBfsKernelProfile)));
              std::cout << "frontier_window_config: mode=legacy_bam_ptr"
                        << " block_threads=" << numthreads
-                       << " configured_worker_warps=" << settings.frontierWorkerWarps
+                       << " frontier_schedule=one_warp_per_vertex"
                        << std::endl;
          } else if (type == FRONTIER_COALESCE) {
              std::cout << "frontier_window_config: mode=gpu_resident"
@@ -2235,6 +2274,14 @@ int main(int argc, char *argv[]) {
                  cuda_err_chk(cudaMemset(async_stats_d,
                                          0,
                                          sizeof(AsyncPageCacheStats)));
+             }
+             if (legacy_profile_d != nullptr) {
+                 cuda_err_chk(cudaMemset(legacy_profile_d, 0,
+                                         sizeof(LegacyBfsKernelProfile)));
+                 cuda_err_chk(cudaMemset(h_pc->pdt.legacy_submit_retry_cycles,
+                                         0, sizeof(uint64_t)));
+                 cuda_err_chk(cudaMemset(h_pc->pdt.legacy_wait_poll_cycles,
+                                         0, sizeof(uint64_t)));
              }
              cuda_err_chk(cudaDeviceSynchronize());
 #ifdef BAM_ENABLE_NVMF_REMOTE
@@ -2387,13 +2434,10 @@ int main(int argc, char *argv[]) {
                          break;
                      case FRONTIER_COALESCE_PTR_PC:
                      {
-                         const uint64_t worker_warps = std::min(
-                             active, static_cast<uint64_t>(settings.frontierWorkerWarps));
-                         numblocks = (worker_warps + kFrontierWindowWarpsPerBlock - 1) /
-                                     kFrontierWindowWarpsPerBlock;
+                         numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
                          assert(numblocks <= 0xFFFFFFFF);
                          //printf("numblocks: %llu\t", numblocks);
-                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d, worker_warps);
+                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d, legacy_profile_d);
                          tmp_front = curr_frontier_d;
                          curr_frontier_d = next_frontier_d;
                          next_frontier_d = tmp_front;
@@ -2497,6 +2541,20 @@ int main(int argc, char *argv[]) {
                                          sizeof(async_stats),
                                          cudaMemcpyDeviceToHost));
              }
+             LegacyBfsKernelProfile legacy_profile = {};
+             uint64_t legacy_submit_retry_cycles = 0;
+             uint64_t legacy_wait_poll_cycles = 0;
+             if (legacy_profile_d != nullptr) {
+                 cuda_err_chk(cudaMemcpy(&legacy_profile, legacy_profile_d,
+                                         sizeof(legacy_profile),
+                                         cudaMemcpyDeviceToHost));
+                 cuda_err_chk(cudaMemcpy(&legacy_submit_retry_cycles,
+                                         h_pc->pdt.legacy_submit_retry_cycles,
+                                         sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                 cuda_err_chk(cudaMemcpy(&legacy_wait_poll_cycles,
+                                         h_pc->pdt.legacy_wait_poll_cycles,
+                                         sizeof(uint64_t), cudaMemcpyDeviceToHost));
+             }
 
              if (settings.verify) {
                  std::vector<uint64_t> host_offsets(
@@ -2584,6 +2642,12 @@ int main(int argc, char *argv[]) {
              const uint64_t remote_worker_completed_min = 0;
              const uint64_t remote_worker_completed_max = 0;
 #endif
+             const uint64_t legacy_io_accounted_cycles =
+                 legacy_wait_poll_cycles + legacy_submit_retry_cycles;
+             const uint64_t legacy_other_cycles =
+                 legacy_profile.control_cycles +
+                 (legacy_profile.access_cycles > legacy_io_accounted_cycles ?
+                  legacy_profile.access_cycles - legacy_io_accounted_cycles : 0);
              std::cout << "BFS Metrics:"
                        << " frontier_mode="
                        << (type == FRONTIER_WINDOW_PC ?
@@ -2636,11 +2700,27 @@ int main(int argc, char *argv[]) {
                        << " retry_count=" << async_stats.retries
                        << " duplicate_miss_joined="
                        << async_stats.duplicate_miss_joined
+                       << " pending_rounds="
+                       << async_stats.pending_rounds
                        << " ready_while_pending="
                        << async_stats.ready_while_pending
                        << " max_pending_per_warp="
                        << async_stats.max_pending_per_warp
                        << " async_errors=" << async_stats.errors
+                       << " legacy_active_cycles="
+                       << legacy_profile.active_cycles
+                       << " legacy_useful_cycles="
+                       << legacy_profile.useful_cycles
+                       << " legacy_access_cycles="
+                       << legacy_profile.access_cycles
+                       << " legacy_control_cycles="
+                       << legacy_profile.control_cycles
+                       << " legacy_wait_poll_cycles="
+                       << legacy_wait_poll_cycles
+                       << " legacy_submit_retry_cycles="
+                       << legacy_submit_retry_cycles
+                       << " legacy_other_cycles="
+                       << legacy_other_cycles
                        << std::endl;
              if(iter > 1){
                  printf("run %*d: ", 3, i);
@@ -2677,6 +2757,8 @@ int main(int argc, char *argv[]) {
          }
          if (async_stats_d != nullptr)
              cuda_err_chk(cudaFree(async_stats_d));
+         if (legacy_profile_d != nullptr)
+             cuda_err_chk(cudaFree(legacy_profile_d));
          if (curr_frontier_d != nullptr)
              cuda_err_chk(cudaFree(curr_frontier_d));
          if (next_frontier_d != nullptr)

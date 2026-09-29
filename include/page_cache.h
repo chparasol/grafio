@@ -600,6 +600,9 @@ struct page_cache_d_t {
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_progress_gate_skip_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_progress_quiet_until;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_progress_owner_tags;
+    /* BaM-NoF motivation profiling. These counters are disabled when null. */
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_submit_retry_cycles;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_wait_poll_cycles;
     uint32_t remote_queue_lock_capacity;
     uint32_t remote_completion_slot_count;
     uint64_t remote_progress_watchdog_cycles;
@@ -2636,7 +2639,8 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
                                            const uint8_t opcode,
                                            const uint64_t starting_lba,
                                            const uint64_t n_blocks,
-                                           const unsigned long long pc_entry) {
+                                           const unsigned long long pc_entry,
+                                           const uint32_t profile_weight = 1) {
     PageCacheRemoteRequest request_state = {};
     GpuCompletionDesc completion = {};
     bool done = false;
@@ -2646,6 +2650,7 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
     uint32_t progress_lock_busy_backoff = 0;
     uint32_t follower_probe_delay = 0;
     uint32_t follower_probe_backoff = 0;
+    const uint64_t submit_start = clock64();
     int rc = page_cache_remote_issue_request(pc,
                                              queue_index,
                                              opcode,
@@ -2653,9 +2658,16 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
                                              n_blocks,
                                              pc_entry,
                                              &request_state);
+    if (pc->legacy_submit_retry_cycles != nullptr) {
+        pc->legacy_submit_retry_cycles->fetch_add(
+            (clock64() - submit_start) * profile_weight,
+            simt::memory_order_relaxed);
+    }
     if (rc != 0) {
         return rc;
     }
+
+    const uint64_t wait_start = clock64();
 
     const uint64_t poller_tag = page_cache_remote_progress_poller_tag(
         pc,
@@ -2675,6 +2687,11 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
                                                        &completion,
                                                        &request_complete);
             if (rc != 0 || request_complete) {
+                if (pc->legacy_wait_poll_cycles != nullptr) {
+                    pc->legacy_wait_poll_cycles->fetch_add(
+                        (clock64() - wait_start) * profile_weight,
+                        simt::memory_order_relaxed);
+                }
                 page_cache_remote_release_progress_owner(pc,
                                                          request_state.remote_queue,
                                                          poller_tag);
@@ -2687,6 +2704,11 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
         int service_rc = page_cache_remote_queue_error(
             pc, request_state.remote_queue);
         if (service_rc != 0) {
+            if (pc->legacy_wait_poll_cycles != nullptr) {
+                pc->legacy_wait_poll_cycles->fetch_add(
+                    (clock64() - wait_start) * profile_weight,
+                    simt::memory_order_relaxed);
+            }
             page_cache_remote_release_progress_owner(pc,
                                                      request_state.remote_queue,
                                                      poller_tag);
@@ -2719,6 +2741,11 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
             int service_rc = page_cache_remote_queue_error(
                 pc, request_state.remote_queue);
             if (service_rc != 0) {
+                if (pc->legacy_wait_poll_cycles != nullptr) {
+                    pc->legacy_wait_poll_cycles->fetch_add(
+                        (clock64() - wait_start) * profile_weight,
+                        simt::memory_order_relaxed);
+                }
                 page_cache_remote_release_progress_owner(pc,
                                                          request_state.remote_queue,
                                                          poller_tag);
@@ -2798,6 +2825,11 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
 #endif
 
         if (rc != 0 && rc != -EAGAIN) {
+            if (pc->legacy_wait_poll_cycles != nullptr) {
+                pc->legacy_wait_poll_cycles->fetch_add(
+                    (clock64() - wait_start) * profile_weight,
+                    simt::memory_order_relaxed);
+            }
             page_cache_remote_release_progress_owner(pc,
                                                      request_state.remote_queue,
                                                      poller_tag);
@@ -3109,6 +3141,8 @@ struct page_cache_t {
     BufferPtr remote_progress_gate_skip_count_buf;
     BufferPtr remote_progress_quiet_until_buf;
     BufferPtr remote_progress_owner_tags_buf;
+    BufferPtr legacy_submit_retry_cycles_buf;
+    BufferPtr legacy_wait_poll_cycles_buf;
     BufferPtr remote_bounce_worker_blocks_done_buf;
 
     void sync_device_state() {
@@ -3118,6 +3152,14 @@ struct page_cache_t {
     void reset_remote_debug_counters() {
         if (pdt.remote_issue_count != nullptr) {
             cuda_err_chk(cudaMemset(pdt.remote_issue_count, 0, sizeof(*pdt.remote_issue_count)));
+        }
+        if (pdt.legacy_submit_retry_cycles != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.legacy_submit_retry_cycles, 0,
+                                    sizeof(*pdt.legacy_submit_retry_cycles)));
+        }
+        if (pdt.legacy_wait_poll_cycles != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.legacy_wait_poll_cycles, 0,
+                                    sizeof(*pdt.legacy_wait_poll_cycles)));
         }
         if (pdt.remote_issue_count_per_queue != nullptr) {
             cuda_err_chk(cudaMemset(pdt.remote_issue_count_per_queue, 0,
@@ -3724,6 +3766,10 @@ struct page_cache_t {
         remote_progress_owner_tags_buf =
             createBuffer(remote_queue_lock_capacity * sizeof(simt::atomic<uint64_t, simt::thread_scope_device>),
                          cudaDevice);
+        legacy_submit_retry_cycles_buf =
+            createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
+        legacy_wait_poll_cycles_buf =
+            createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
         remote_bounce_worker_blocks_done_buf = createBuffer(sizeof(uint32_t), cudaDevice);
         pdt.ctrl_counter = (simt::atomic<uint64_t, simt::thread_scope_device>*)ctrl_counter_buf.get();
         pdt.page_size = ps;
@@ -3778,6 +3824,10 @@ struct page_cache_t {
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_progress_lock_busy_count_buf.get();
         pdt.remote_progress_gate_skip_count =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_progress_gate_skip_count_buf.get();
+        pdt.legacy_submit_retry_cycles =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)legacy_submit_retry_cycles_buf.get();
+        pdt.legacy_wait_poll_cycles =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)legacy_wait_poll_cycles_buf.get();
         pdt.remote_progress_quiet_until =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_progress_quiet_until_buf.get();
         pdt.remote_progress_owner_tags =
@@ -4712,6 +4762,7 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
     //bool miss = false;
     //T ret;
     uint64_t read_state,st,st_new;
+    uint64_t legacy_follower_wait_start = 0;
     read_state = pages[index].state.fetch_add(count, simt::memory_order_acquire);
     do {
         st = (read_state >> (CNT_SHIFT+1)) & 0x03;
@@ -4719,6 +4770,13 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
         switch (st) {
             //invalid
         case NV_NB:
+            if (legacy_follower_wait_start != 0 &&
+                cache.legacy_wait_poll_cycles != nullptr) {
+                cache.legacy_wait_poll_cycles->fetch_add(
+                    clock64() - legacy_follower_wait_start,
+                    simt::memory_order_relaxed);
+                legacy_follower_wait_start = 0;
+            }
             st_new = pages[index].state.fetch_or(BUSY, simt::memory_order_acquire);
             if ((st_new & BUSY) == 0) {
                 uint64_t st_new_st = (st_new >> (CNT_SHIFT+1)) & 0x03;
@@ -4789,6 +4847,12 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
             break;
             //valid
         case V_NB:
+            if (legacy_follower_wait_start != 0 &&
+                cache.legacy_wait_poll_cycles != nullptr) {
+                cache.legacy_wait_poll_cycles->fetch_add(
+                    clock64() - legacy_follower_wait_start,
+                    simt::memory_order_relaxed);
+            }
             if (write && ((read_state & DIRTY) == 0))
                 pages[index].state.fetch_or(DIRTY, simt::memory_order_relaxed);
             //uint32_t page_trans = pages[index].offset.load(simt::memory_order_acquire);
@@ -4805,6 +4869,9 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
             break;
         case NV_B:
         case V_B:
+            if (legacy_follower_wait_start == 0) {
+                legacy_follower_wait_start = clock64();
+            }
         default:
             break;
 
