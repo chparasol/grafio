@@ -77,6 +77,17 @@ struct page_cache_t;
 
 struct page_cache_d_t;
 
+/* Optional, sampled profiling context for the legacy blocking bam_ptr path.
+ * A context is private to one sampled BFS warp.  The fields are updated only
+ * on page transitions (not on every edge) and are therefore deliberately
+ * separate from the always-on page-cache statistics. */
+struct LegacyBlockingWarpProfile {
+    unsigned long long miss_submit_cycles;
+    unsigned long long remote_wait_cycles;
+    unsigned long long coalesced_wait_cycles;
+    unsigned long long first_blocking_edge;
+};
+
 enum page_cache_io_backend_t {
     PAGE_CACHE_IO_BACKEND_LOCAL_NVME = 0,
     PAGE_CACHE_IO_BACKEND_REMOTE_RING = 1
@@ -431,10 +442,21 @@ struct bam_ptr {
     size_t end = 0;
     int64_t range_id = -1;
     T* addr = nullptr;
+    LegacyBlockingWarpProfile* blocking_profile = nullptr;
+    uint64_t profile_edge_end = 0;
 
     __forceinline__
     __host__ __device__
     bam_ptr(array_d_t<T>* a) { init(a); }
+
+    __forceinline__
+    __host__ __device__
+    bam_ptr(array_d_t<T>* a, LegacyBlockingWarpProfile* profile,
+            uint64_t edge_end) {
+        init(a);
+        blocking_profile = profile;
+        profile_edge_end = edge_end;
+    }
 
     __forceinline__
     __host__ __device__
@@ -460,7 +482,9 @@ struct bam_ptr {
         ////printf("++++acquire: i: %llu\tpage: %llu\tstart: %llu\tend: %llu\trange: %llu\n",
 //            (unsigned long long) i, (unsigned long long) page, (unsigned long long) start, (unsigned long long) end, (unsigned long long) range_id);
         fini(); //destructor
-        addr = (T*) array->acquire_page(i, page, start, end, range_id);
+        addr = (T*) array->acquire_page(i, page, start, end, range_id,
+                                        blocking_profile, i,
+                                        profile_edge_end);
 //        //printf("----acquire: i: %llu\tpage: %llu\tstart: %llu\tend: %llu\trange: %llu\n",
 //            (unsigned long long) i, (unsigned long long) page, (unsigned long long) start, (unsigned long long) end, (unsigned long long) range_id);
         return addr;
@@ -582,6 +606,9 @@ struct page_cache_d_t {
     GpuCompletionDesc* remote_direct_completion_slots;
     uint64_t remote_direct_completion_slot_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_issue_count;
+    simt::atomic<uint64_t, simt::thread_scope_device>* remote_read_issue_count;
+    simt::atomic<uint64_t, simt::thread_scope_device>* remote_write_issue_count;
+    simt::atomic<uint64_t, simt::thread_scope_device>* remote_other_issue_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_issue_count_per_queue;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_try_finish_pending_count;
     simt::atomic<uint64_t, simt::thread_scope_device>* remote_retry_eagain_count;
@@ -607,6 +634,8 @@ struct page_cache_d_t {
     simt::atomic<uint64_t, simt::thread_scope_device>* legacy_repeated_page_fills;
     simt::atomic<uint64_t, simt::thread_scope_device>* legacy_cache_evictions;
     simt::atomic<uint64_t, simt::thread_scope_device>* legacy_pending_polls;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_busy_page_wait_events;
+    simt::atomic<uint64_t, simt::thread_scope_device>* legacy_dirty_eviction_writebacks;
     simt::atomic<uint32_t, simt::thread_scope_device>* legacy_fill_bitmap;
     uint64_t legacy_fill_bitmap_words;
     uint32_t remote_queue_lock_capacity;
@@ -692,6 +721,9 @@ struct PageCacheReadToken {
 
 struct PageCacheRemoteDebugCounters {
     uint64_t issue_count;
+    uint64_t read_issue_count;
+    uint64_t write_issue_count;
+    uint64_t other_issue_count;
     uint64_t try_finish_pending_count;
     uint64_t retry_eagain_count;
     uint64_t submit_lock_eagain_count;
@@ -755,6 +787,23 @@ __device__
 void page_cache_remote_debug_inc(simt::atomic<uint64_t, simt::thread_scope_device>* counter) {
     if (counter != nullptr) {
         counter->fetch_add(1, simt::memory_order_relaxed);
+    }
+}
+
+/* Count submitted remote commands by opcode.  The total remains for
+ * compatibility, but consumers must use the typed counters when interpreting
+ * read traffic versus eviction/writeback traffic. */
+__forceinline__
+__device__
+void page_cache_remote_debug_record_issue(page_cache_d_t* pc,
+                                          const uint8_t opcode) {
+    page_cache_remote_debug_inc(pc->remote_issue_count);
+    if (opcode == BAM_NVMF_OP_READ) {
+        page_cache_remote_debug_inc(pc->remote_read_issue_count);
+    } else if (opcode == BAM_NVMF_OP_WRITE) {
+        page_cache_remote_debug_inc(pc->remote_write_issue_count);
+    } else {
+        page_cache_remote_debug_inc(pc->remote_other_issue_count);
     }
 }
 
@@ -1806,7 +1855,7 @@ int page_cache_remote_issue_request_impl(page_cache_d_t* pc,
             }
 
             if (rc == 0) {
-                page_cache_remote_debug_inc(pc->remote_issue_count);
+                page_cache_remote_debug_record_issue(pc, opcode);
                 page_cache_remote_debug_inc(
                     &pc->remote_issue_count_per_queue[remote_queue]);
             }
@@ -1889,7 +1938,7 @@ int page_cache_remote_issue_request_impl(page_cache_d_t* pc,
         }
 
         if (rc == 0) {
-            page_cache_remote_debug_inc(pc->remote_issue_count);
+            page_cache_remote_debug_record_issue(pc, opcode);
             page_cache_remote_debug_inc(&pc->remote_issue_count_per_queue[remote_queue]);
         }
         return rc;
@@ -2207,7 +2256,7 @@ int page_cache_remote_issue_request_direct_warp_batch(
                                 pc->remote_submit_batch_request_count,
                                 (uint64_t)__popc(queue_lane_mask));
                         }
-                        page_cache_remote_debug_inc(pc->remote_issue_count);
+                        page_cache_remote_debug_record_issue(pc, opcode);
                         page_cache_remote_debug_inc(
                             &pc->remote_issue_count_per_queue[remote_queue]);
                         lane_pending = false;
@@ -2646,7 +2695,8 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
                                            const uint64_t starting_lba,
                                            const uint64_t n_blocks,
                                            const unsigned long long pc_entry,
-                                           const uint32_t profile_weight = 1) {
+                                           const uint32_t profile_weight = 1,
+                                           LegacyBlockingWarpProfile* profile = nullptr) {
     PageCacheRemoteRequest request_state = {};
     GpuCompletionDesc completion = {};
     bool done = false;
@@ -2668,6 +2718,10 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
         pc->legacy_submit_retry_cycles->fetch_add(
             (clock64() - submit_start) * profile_weight,
             simt::memory_order_relaxed);
+    }
+    if (profile != nullptr) {
+        atomicAdd(&profile->miss_submit_cycles,
+                  (unsigned long long)(clock64() - submit_start));
     }
     if (rc != 0) {
         return rc;
@@ -2693,6 +2747,10 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
                                                        &completion,
                                                        &request_complete);
             if (rc != 0 || request_complete) {
+                if (profile != nullptr) {
+                    atomicAdd(&profile->remote_wait_cycles,
+                              (unsigned long long)(clock64() - wait_start));
+                }
                 if (pc->legacy_wait_poll_cycles != nullptr) {
                     pc->legacy_wait_poll_cycles->fetch_add(
                         (clock64() - wait_start) * profile_weight,
@@ -2710,6 +2768,10 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
         int service_rc = page_cache_remote_queue_error(
             pc, request_state.remote_queue);
         if (service_rc != 0) {
+            if (profile != nullptr) {
+                atomicAdd(&profile->remote_wait_cycles,
+                          (unsigned long long)(clock64() - wait_start));
+            }
             if (pc->legacy_wait_poll_cycles != nullptr) {
                 pc->legacy_wait_poll_cycles->fetch_add(
                     (clock64() - wait_start) * profile_weight,
@@ -2747,6 +2809,10 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
             int service_rc = page_cache_remote_queue_error(
                 pc, request_state.remote_queue);
             if (service_rc != 0) {
+                if (profile != nullptr) {
+                    atomicAdd(&profile->remote_wait_cycles,
+                              (unsigned long long)(clock64() - wait_start));
+                }
                 if (pc->legacy_wait_poll_cycles != nullptr) {
                     pc->legacy_wait_poll_cycles->fetch_add(
                         (clock64() - wait_start) * profile_weight,
@@ -2831,6 +2897,10 @@ int page_cache_remote_issue_and_try_finish(page_cache_d_t* pc,
 #endif
 
         if (rc != 0 && rc != -EAGAIN) {
+            if (profile != nullptr) {
+                atomicAdd(&profile->remote_wait_cycles,
+                          (unsigned long long)(clock64() - wait_start));
+            }
             if (pc->legacy_wait_poll_cycles != nullptr) {
                 pc->legacy_wait_poll_cycles->fetch_add(
                     (clock64() - wait_start) * profile_weight,
@@ -3129,6 +3199,9 @@ struct page_cache_t {
     BufferPtr remote_direct_completion_generations_buf;
     BufferPtr remote_direct_completion_slots_buf;
     BufferPtr remote_issue_count_buf;
+    BufferPtr remote_read_issue_count_buf;
+    BufferPtr remote_write_issue_count_buf;
+    BufferPtr remote_other_issue_count_buf;
     BufferPtr remote_issue_count_per_queue_buf;
     BufferPtr remote_try_finish_pending_count_buf;
     BufferPtr remote_retry_eagain_count_buf;
@@ -3158,6 +3231,18 @@ struct page_cache_t {
     void reset_remote_debug_counters() {
         if (pdt.remote_issue_count != nullptr) {
             cuda_err_chk(cudaMemset(pdt.remote_issue_count, 0, sizeof(*pdt.remote_issue_count)));
+        }
+        if (pdt.remote_read_issue_count != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.remote_read_issue_count, 0,
+                                    sizeof(*pdt.remote_read_issue_count)));
+        }
+        if (pdt.remote_write_issue_count != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.remote_write_issue_count, 0,
+                                    sizeof(*pdt.remote_write_issue_count)));
+        }
+        if (pdt.remote_other_issue_count != nullptr) {
+            cuda_err_chk(cudaMemset(pdt.remote_other_issue_count, 0,
+                                    sizeof(*pdt.remote_other_issue_count)));
         }
         if (pdt.legacy_submit_retry_cycles != nullptr) {
             cuda_err_chk(cudaMemset(pdt.legacy_submit_retry_cycles, 0,
@@ -3249,6 +3334,24 @@ struct page_cache_t {
         if (pdt.remote_issue_count != nullptr) {
             cuda_err_chk(cudaMemcpy(&counters.issue_count, pdt.remote_issue_count,
                                     sizeof(counters.issue_count), cudaMemcpyDeviceToHost));
+        }
+        if (pdt.remote_read_issue_count != nullptr) {
+            cuda_err_chk(cudaMemcpy(&counters.read_issue_count,
+                                    pdt.remote_read_issue_count,
+                                    sizeof(counters.read_issue_count),
+                                    cudaMemcpyDeviceToHost));
+        }
+        if (pdt.remote_write_issue_count != nullptr) {
+            cuda_err_chk(cudaMemcpy(&counters.write_issue_count,
+                                    pdt.remote_write_issue_count,
+                                    sizeof(counters.write_issue_count),
+                                    cudaMemcpyDeviceToHost));
+        }
+        if (pdt.remote_other_issue_count != nullptr) {
+            cuda_err_chk(cudaMemcpy(&counters.other_issue_count,
+                                    pdt.remote_other_issue_count,
+                                    sizeof(counters.other_issue_count),
+                                    cudaMemcpyDeviceToHost));
         }
         if (pdt.remote_try_finish_pending_count != nullptr) {
             cuda_err_chk(cudaMemcpy(&counters.try_finish_pending_count, pdt.remote_try_finish_pending_count,
@@ -3377,6 +3480,9 @@ struct page_cache_t {
           pdt.remote_direct_completion_slots = nullptr;
           pdt.remote_direct_completion_slot_count = 0;
           pdt.remote_issue_count = nullptr;
+          pdt.remote_read_issue_count = nullptr;
+          pdt.remote_write_issue_count = nullptr;
+          pdt.remote_other_issue_count = nullptr;
           pdt.remote_issue_count_per_queue = nullptr;
           pdt.remote_try_finish_pending_count = nullptr;
           pdt.remote_retry_eagain_count = nullptr;
@@ -3732,6 +3838,9 @@ struct page_cache_t {
             createBuffer(remote_direct_completion_slot_count * sizeof(GpuCompletionDesc),
                          cudaDevice);
         remote_issue_count_buf = createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
+        remote_read_issue_count_buf = createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
+        remote_write_issue_count_buf = createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
+        remote_other_issue_count_buf = createBuffer(sizeof(simt::atomic<uint64_t, simt::thread_scope_device>), cudaDevice);
         remote_issue_count_per_queue_buf =
             createBuffer(remote_queue_lock_capacity * sizeof(simt::atomic<uint64_t, simt::thread_scope_device>),
                          cudaDevice);
@@ -3797,6 +3906,12 @@ struct page_cache_t {
         pdt.remote_direct_completion_slot_count = remote_direct_completion_slot_count;
         pdt.remote_issue_count =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_issue_count_buf.get();
+        pdt.remote_read_issue_count =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_read_issue_count_buf.get();
+        pdt.remote_write_issue_count =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_write_issue_count_buf.get();
+        pdt.remote_other_issue_count =
+            (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_other_issue_count_buf.get();
         pdt.remote_issue_count_per_queue =
             (simt::atomic<uint64_t, simt::thread_scope_device>*)remote_issue_count_per_queue_buf.get();
         pdt.remote_try_finish_pending_count =
@@ -4118,7 +4233,12 @@ struct range_d_t {
     void release_page(const size_t pg, const uint32_t count) const;
     __forceinline__
     __device__
-    uint64_t acquire_page(const size_t pg, const uint32_t count, const bool write, const uint32_t ctrl, const uint32_t queue) ;
+    uint64_t acquire_page(const size_t pg, const uint32_t count,
+                          const bool write, const uint32_t ctrl,
+                          const uint32_t queue,
+                          LegacyBlockingWarpProfile* profile = nullptr,
+                          const uint64_t edge_index = 0,
+                          const uint64_t edge_end = 0) ;
     __forceinline__
     __device__
     PageCacheReadStatus try_acquire_page_read_async(const size_t pg,
@@ -4758,7 +4878,11 @@ void range_d_t<T>::release_page_async(PageCacheReadToken* token) const {
 template <typename T>
 __forceinline__
 __device__
-uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const bool write, const uint32_t ctrl_, const uint32_t queue) {
+uint64_t range_d_t<T>::acquire_page(
+    const size_t pg, const uint32_t count, const bool write,
+    const uint32_t ctrl_, const uint32_t queue,
+    LegacyBlockingWarpProfile* profile, const uint64_t edge_index,
+    const uint64_t edge_end) {
     uint64_t index = pg;
     //uint32_t global_address = (index << cache.n_ranges_bits) | range_id;
     //access_cnt.fetch_add(count, simt::memory_order_relaxed);
@@ -4769,6 +4893,7 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
     //T ret;
     uint64_t read_state,st,st_new;
     uint64_t legacy_follower_wait_start = 0;
+    uint64_t legacy_owner_submit_start = 0;
     uint64_t legacy_local_pending_polls = 0;
     read_state = pages[index].state.fetch_add(count, simt::memory_order_acquire);
     do {
@@ -4777,6 +4902,11 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
         switch (st) {
             //invalid
         case NV_NB:
+            if (legacy_follower_wait_start != 0 && profile != nullptr) {
+                atomicAdd(&profile->coalesced_wait_cycles,
+                          (unsigned long long)(clock64() -
+                              legacy_follower_wait_start));
+            }
             if (legacy_follower_wait_start != 0 &&
                 cache.legacy_wait_poll_cycles != nullptr) {
                 cache.legacy_wait_poll_cycles->fetch_add(
@@ -4795,6 +4925,11 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
             if ((st_new & BUSY) == 0) {
                 uint64_t st_new_st = (st_new >> (CNT_SHIFT+1)) & 0x03;
                 if (st_new_st == NV_NB) { 
+                    if (profile != nullptr) {
+                        atomicMin(&profile->first_blocking_edge,
+                                  (unsigned long long)edge_index);
+                        legacy_owner_submit_start = clock64();
+                    }
                     uint32_t page_trans = cache.find_slot(index, range_id, queue);
                     //fill in
                     //uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4823,12 +4958,19 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
                     }
                     if (page_cache_uses_remote_ring(&cache)) {
                         uint32_t remote_queue = page_cache_remote_queue(&cache, queue);
+                        if (profile != nullptr) {
+                            atomicAdd(&profile->miss_submit_cycles,
+                                      (unsigned long long)(clock64() -
+                                          legacy_owner_submit_start));
+                        }
                         int rc = page_cache_remote_issue_and_try_finish(&cache,
                                                                         remote_queue,
                                                                         BAM_NVMF_OP_READ,
                                                                         ((b_page) * cache.n_blocks_per_page),
                                                                         cache.n_blocks_per_page,
-                                                                        page_trans);
+                                                                        page_trans,
+                                                                        1,
+                                                                        profile);
                         if (rc != 0) {
                             page_cache_remote_fail("owner miss read failed",
                                                    remote_queue,
@@ -4878,6 +5020,11 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
             break;
             //valid
         case V_NB:
+            if (legacy_follower_wait_start != 0 && profile != nullptr) {
+                atomicAdd(&profile->coalesced_wait_cycles,
+                          (unsigned long long)(clock64() -
+                              legacy_follower_wait_start));
+            }
             if (legacy_follower_wait_start != 0 &&
                 cache.legacy_wait_poll_cycles != nullptr) {
                 cache.legacy_wait_poll_cycles->fetch_add(
@@ -4909,6 +5056,14 @@ uint64_t range_d_t<T>::acquire_page(const size_t pg, const uint32_t count, const
             ++legacy_local_pending_polls;
             if (legacy_follower_wait_start == 0) {
                 legacy_follower_wait_start = clock64();
+                if (cache.legacy_busy_page_wait_events != nullptr) {
+                    cache.legacy_busy_page_wait_events->fetch_add(
+                        1, simt::memory_order_relaxed);
+                }
+                if (profile != nullptr) {
+                    atomicMin(&profile->first_blocking_edge,
+                              (unsigned long long)edge_index);
+                }
             }
         default:
             break;
@@ -5048,7 +5203,11 @@ struct array_d_t {
     __forceinline__
     __device__
     void coalesce_page(const uint32_t lane, const uint32_t mask, const int64_t r, const uint64_t page, const uint64_t gaddr, const bool write,
-                       uint32_t& eq_mask, int& master, uint32_t& count, uint64_t& base_master) const {
+                       uint32_t& eq_mask, int& master, uint32_t& count,
+                       uint64_t& base_master,
+                       LegacyBlockingWarpProfile* profile = nullptr,
+                       const uint64_t edge_index = 0,
+                       const uint64_t edge_end = 0) const {
         uint32_t ctrl;
         uint32_t queue;
         uint32_t leader = __ffs(mask) - 1;
@@ -5076,7 +5235,8 @@ struct array_d_t {
         count = __popc(eq_mask);
         if (master == lane) {
             //std::pair<uint64_t, bool> base_memcpyflag;
-            base = r_->acquire_page(page, count, dirty, ctrl, queue);
+            base = r_->acquire_page(page, count, dirty, ctrl, queue,
+                                    profile, edge_index, edge_end);
             base_master = base;
 //                //printf("++tid: %llu\tbase: %p  page:%llu\n", (unsigned long long) threadIdx.x, base_master, (unsigned long long) page);
         }
@@ -5200,7 +5360,11 @@ struct array_d_t {
     }
     __forceinline__
     __device__
-    void* acquire_page(const size_t i, data_page_t*& page_, size_t& start, size_t& end, int64_t& r) const {
+    void* acquire_page(const size_t i, data_page_t*& page_, size_t& start,
+                       size_t& end, int64_t& r,
+                       LegacyBlockingWarpProfile* profile = nullptr,
+                       const uint64_t edge_index = 0,
+                       const uint64_t edge_end = 0) const {
         uint32_t lane = lane_id();
         r = find_range(i);
         auto r_ = d_ranges+r;
@@ -5221,7 +5385,8 @@ struct array_d_t {
             uint64_t subindex = r_->get_subindex(i);
             uint64_t gaddr = r_->get_global_address(page);
 
-            coalesce_page(lane, mask, r, page, gaddr, false, eq_mask, master, count, base_master);
+            coalesce_page(lane, mask, r, page, gaddr, false, eq_mask, master,
+                          count, base_master, profile, edge_index, edge_end);
             page_ = &r_->pages[page];
 
 
@@ -5738,6 +5903,10 @@ uint32_t page_cache_d_t::find_slot(uint64_t address, uint64_t range_id, const ui
                         //while ((new_expected_state & CNT_MASK ) != 0) new_expected_state = this->ranges[previous_range][previous_address].state.load(simt::memory_order_acquire);
                         if (((new_expected_state & CNT_MASK ) == 0) ) {
                             if ((new_expected_state & DIRTY)) {
+                                if (legacy_dirty_eviction_writebacks != nullptr) {
+                                    legacy_dirty_eviction_writebacks->fetch_add(
+                                        1, simt::memory_order_relaxed);
+                                }
                                 int rc = page_cache_write_back_page(this,
                                                                     previous_range,
                                                                     previous_address,

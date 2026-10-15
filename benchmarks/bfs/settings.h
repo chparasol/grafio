@@ -442,7 +442,7 @@ void Settings::parseArguments(int argc, char** argv)
         {OPT_REMOTE_SUBMIT_BATCH, OptionPtr(new Option<uint32_t>(remoteSubmitBatch, "count", "remote_submit_batch", "maximum submissions per worker service pass", "32"))},
         {OPT_REMOTE_COMPLETION_BATCH, OptionPtr(new Option<uint32_t>(remoteCompletionBatch, "count", "remote_completion_batch", "maximum completions per worker service pass", "32"))},
         {OPT_EXECUTION_MODE, OptionPtr(new Option<uint32_t>(executionMode, "choice", "execution_mode", "0=legacy bam_ptr, 1=single-task token/poll, 2=multi-task async window, 3=explicit blocking page, 4=page-aware bam_ptr control", "0"))},
-        {OPT_ASYNC_PAGE_CACHE_WINDOW, OptionPtr(new Option<uint32_t>(asyncPageCacheWindow, "count", "async_page_cache_window", "per-warp task window (2-32); modes 1, 3, and 4 always use 1", "8"))},
+        {OPT_ASYNC_PAGE_CACHE_WINDOW, OptionPtr(new Option<uint32_t>(asyncPageCacheWindow, "count", "async_page_cache_window", "per-warp task window (1-32); modes 1, 3, and 4 always use 1", "8"))},
         {OPT_FRONTIER_WORKER_WARPS, OptionPtr(new Option<uint32_t>(frontierWorkerWarps, "count", "frontier_worker_warps", "fixed worker-warp budget shared by sync and async window modes", "4096"))},
         {'I', OptionPtr(new Option<int32_t>(spdkShmId, "identifier", "spdk_shm_id", "SPDK shared memory id", "-1"))},
         {OPT_SPDK_MEM_MB, OptionPtr(new Option<uint32_t>(spdkMemSizeMb, "count", "spdk_mem_mb", "SPDK memory size in MB", "0"))},

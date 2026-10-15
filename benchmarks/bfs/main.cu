@@ -167,6 +167,32 @@ const char* const intel_ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/l
 
 typedef uint64_t EdgeT;
 
+struct LegacyBlockingProfileSummary {
+    unsigned long long sampled_warps;
+    unsigned long long sampled_edges;
+    unsigned long long warps_with_blocking_miss;
+    unsigned long long edges_behind_first_blocking_miss;
+    unsigned long long total_cycles;
+    unsigned long long bfs_compute_cycles;
+    unsigned long long cache_access_cycles;
+    unsigned long long miss_submit_cycles;
+    unsigned long long remote_wait_cycles;
+    unsigned long long coalesced_wait_cycles;
+    unsigned long long frontier_control_cycles;
+    unsigned long long blocked_suffix_histogram[7];
+};
+
+__forceinline__ __host__ __device__
+uint64_t legacy_profile_mix64(uint64_t value)
+{
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    return value;
+}
+
 typedef enum {
     BASELINE = 0,
     COALESCE = 1,
@@ -570,25 +596,73 @@ void kernel_frontier_coalesce_pc(unsigned int *label, const unsigned int level, 
 __global__ __launch_bounds__(128,16)
 void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
                                 const uint64_t *vertexList, array_d_t<uint64_t>* da, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+                                const uint32_t *curr_frontier, uint32_t *next_frontier,
+                                LegacyBlockingProfileSummary* profile_summary,
+                                LegacyBlockingWarpProfile* profile_records,
+                                const uint32_t profile_sample_rate,
+                                const uint32_t profile_seed) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
     if (warpIdx < curr_frontier_size) {
-      bam_ptr<uint64_t> ptr(da);
       const uint32_t nid = curr_frontier[warpIdx];
       const uint64_t start = vertexList[nid];
       const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
       const uint64_t end = vertexList[nid+1];
+      const uint64_t sample_phase = profile_sample_rate == 0 ? 0 :
+          legacy_profile_mix64(((uint64_t)level << 32) ^ profile_seed) %
+              profile_sample_rate;
+      const bool sampled = profile_summary != nullptr &&
+          profile_records != nullptr && profile_sample_rate != 0 &&
+          (warpIdx + sample_phase) % profile_sample_rate == 0;
+      LegacyBlockingWarpProfile* warp_profile = nullptr;
+      uint64_t total_start = 0;
+      uint64_t access_cycles = 0;
+      uint64_t compute_cycles = 0;
+
+      if (sampled) {
+          warp_profile = profile_records +
+              (warpIdx + sample_phase) / profile_sample_rate;
+          if (laneIdx == 0) {
+              warp_profile->miss_submit_cycles = 0;
+              warp_profile->remote_wait_cycles = 0;
+              warp_profile->coalesced_wait_cycles = 0;
+              warp_profile->first_blocking_edge = UINT64MAX;
+              total_start = clock64();
+          }
+          __syncwarp();
+      }
+      bam_ptr<uint64_t> ptr(da, warp_profile, end);
 
 
-        for (uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
-            if (i >= start) {
+        for (uint64_t base = shift_start; base < end; base += WARP_SIZE) {
+            const uint64_t i = base + laneIdx;
+            uint64_t access_start = 0;
+            uint64_t compute_start = 0;
+             if (sampled) {
+                __syncwarp();
+                if (laneIdx == 0) access_start = clock64();
+            }
+            EdgeT next = 0;
+            if (i >= start && i < end) {
                 //const EdgeT next = da->seq_read(i);
-                const EdgeT next = ptr[i];
+                /* Neighbor lists are immutable.  Do not use bam_ptr's
+                 * mutable subscript here: it marks a newly entered page
+                 * DIRTY and turns every later eviction into a remote
+                 * writeback. */
+                next = ptr.read(i);
+            }
+            if (sampled) {
+                __syncwarp();
+                if (laneIdx == 0) {
+                    access_cycles += clock64() - access_start;
+                    compute_start = clock64();
+                }
+            }
 
+            if (i >= start && i < end) {
                 if(label[next] == MYINFINITY) {
                     uint32_t prev = atomicExch(label+next, level+1);
                     if (prev == MYINFINITY) {
@@ -605,6 +679,87 @@ void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int lev
                         next_frontier[mypos] = next;
                     }
 
+                }
+            }
+            if (sampled) {
+                __syncwarp();
+                if (laneIdx == 0) {
+                    compute_cycles += clock64() - compute_start;
+                }
+            }
+        }
+        ptr.fini();
+        if (sampled) {
+            __syncwarp();
+            if (laneIdx == 0) {
+                const uint64_t total_cycles = clock64() - total_start;
+                const uint64_t raw_submit_cycles =
+                    warp_profile->miss_submit_cycles;
+                const uint64_t raw_remote_cycles =
+                    warp_profile->remote_wait_cycles;
+                const uint64_t raw_follower_cycles =
+                    warp_profile->coalesced_wait_cycles;
+                const uint64_t raw_classified_access = raw_submit_cycles +
+                    raw_remote_cycles + raw_follower_cycles;
+                uint64_t submit_cycles = raw_submit_cycles;
+                uint64_t remote_cycles = raw_remote_cycles;
+                uint64_t follower_cycles = raw_follower_cycles;
+                uint64_t cache_cycles = 0;
+                if (raw_classified_access > access_cycles &&
+                    raw_classified_access != 0) {
+                    /* A warp can touch two pages in one SIMD instruction.
+                     * Their owner/follower intervals overlap in wall-clock
+                     * time, so scale them back to the measured warp access
+                     * interval to preserve an exclusive breakdown. */
+                    const double scale =
+                        (double)access_cycles / (double)raw_classified_access;
+                    submit_cycles = (uint64_t)(raw_submit_cycles * scale);
+                    remote_cycles = (uint64_t)(raw_remote_cycles * scale);
+                    follower_cycles = access_cycles - submit_cycles -
+                        remote_cycles;
+                } else {
+                    cache_cycles = access_cycles - raw_classified_access;
+                }
+                const uint64_t classified_total = access_cycles +
+                    compute_cycles;
+                const uint64_t control_cycles = total_cycles > classified_total ?
+                    total_cycles - classified_total : 0;
+
+                atomicAdd(&profile_summary->sampled_warps, 1ULL);
+                atomicAdd(&profile_summary->sampled_edges,
+                          (unsigned long long)(end - start));
+                atomicAdd(&profile_summary->total_cycles,
+                          (unsigned long long)total_cycles);
+                atomicAdd(&profile_summary->bfs_compute_cycles,
+                          (unsigned long long)compute_cycles);
+                atomicAdd(&profile_summary->cache_access_cycles,
+                          (unsigned long long)cache_cycles);
+                atomicAdd(&profile_summary->miss_submit_cycles,
+                          (unsigned long long)submit_cycles);
+                atomicAdd(&profile_summary->remote_wait_cycles,
+                          (unsigned long long)remote_cycles);
+                atomicAdd(&profile_summary->coalesced_wait_cycles,
+                          (unsigned long long)follower_cycles);
+                atomicAdd(&profile_summary->frontier_control_cycles,
+                          (unsigned long long)control_cycles);
+
+                if (warp_profile->first_blocking_edge != UINT64MAX) {
+                    const uint64_t remaining = end >
+                        warp_profile->first_blocking_edge ?
+                        end - warp_profile->first_blocking_edge : 0;
+                    uint32_t bucket = 0;
+                    if (remaining > 1024) bucket = 6;
+                    else if (remaining > 256) bucket = 5;
+                    else if (remaining > 64) bucket = 4;
+                    else if (remaining > 16) bucket = 3;
+                    else if (remaining > 4) bucket = 2;
+                    else if (remaining > 1) bucket = 1;
+                    atomicAdd(&profile_summary->warps_with_blocking_miss,
+                              1ULL);
+                    atomicAdd(&profile_summary->edges_behind_first_blocking_miss,
+                              (unsigned long long)remaining);
+                    atomicAdd(&profile_summary->blocked_suffix_histogram[bucket],
+                              1ULL);
                 }
             }
         }
@@ -2007,8 +2162,19 @@ int main(int argc, char *argv[]) {
          uint64_t* legacy_repeated_page_fills_d = nullptr;
          uint64_t* legacy_cache_evictions_d = nullptr;
          uint64_t* legacy_pending_polls_d = nullptr;
+         uint64_t* legacy_busy_page_wait_events_d = nullptr;
+         uint64_t* legacy_dirty_eviction_writebacks_d = nullptr;
          uint32_t* legacy_fill_bitmap_d = nullptr;
          uint64_t legacy_fill_bitmap_words = 0;
+         LegacyBlockingProfileSummary* legacy_blocking_profile_d = nullptr;
+         LegacyBlockingWarpProfile* legacy_blocking_records_d = nullptr;
+         uint64_t legacy_blocking_record_capacity = 0;
+         const uint32_t legacy_profile_sample_rate =
+             env_u32_or("BAM_LEGACY_PROFILE_SAMPLE_RATE", 0);
+         const uint32_t legacy_profile_seed =
+             env_u32_or("BAM_LEGACY_PROFILE_SEED", 1);
+         const uint32_t legacy_profile_min_samples_per_level =
+             env_u32_or("BAM_LEGACY_PROFILE_MIN_SAMPLES_PER_LEVEL", 0);
          
          if (is_page_cache_impl(type)) {
             if (settings.ofileoffset >
@@ -2065,7 +2231,7 @@ int main(int argc, char *argv[]) {
             if (type != FRONTIER_COALESCE_PTR_PC) {
                 h_pc->pdt.legacy_submit_retry_cycles = nullptr;
                 h_pc->pdt.legacy_wait_poll_cycles = nullptr;
-            } else {
+             } else {
                 legacy_fill_bitmap_words = (graph_pages + 31) / 32;
                 cuda_err_chk(cudaMalloc(&legacy_unique_page_fills_d,
                                         sizeof(uint64_t)));
@@ -2074,6 +2240,10 @@ int main(int argc, char *argv[]) {
                 cuda_err_chk(cudaMalloc(&legacy_cache_evictions_d,
                                         sizeof(uint64_t)));
                 cuda_err_chk(cudaMalloc(&legacy_pending_polls_d,
+                                        sizeof(uint64_t)));
+                cuda_err_chk(cudaMalloc(&legacy_busy_page_wait_events_d,
+                                        sizeof(uint64_t)));
+                cuda_err_chk(cudaMalloc(&legacy_dirty_eviction_writebacks_d,
                                         sizeof(uint64_t)));
                 cuda_err_chk(cudaMalloc(&legacy_fill_bitmap_d,
                                         legacy_fill_bitmap_words *
@@ -2094,13 +2264,37 @@ int main(int argc, char *argv[]) {
                     reinterpret_cast<decltype(
                         h_pc->pdt.legacy_pending_polls)>(
                             legacy_pending_polls_d);
+                h_pc->pdt.legacy_busy_page_wait_events =
+                    reinterpret_cast<decltype(
+                        h_pc->pdt.legacy_busy_page_wait_events)>(
+                            legacy_busy_page_wait_events_d);
+                h_pc->pdt.legacy_dirty_eviction_writebacks =
+                    reinterpret_cast<decltype(
+                        h_pc->pdt.legacy_dirty_eviction_writebacks)>(
+                            legacy_dirty_eviction_writebacks_d);
                 h_pc->pdt.legacy_fill_bitmap =
                     reinterpret_cast<decltype(
                         h_pc->pdt.legacy_fill_bitmap)>(legacy_fill_bitmap_d);
                 h_pc->pdt.legacy_fill_bitmap_words =
                     legacy_fill_bitmap_words;
                 h_pc->sync_device_state();
-            }
+                if (legacy_profile_sample_rate != 0) {
+                    legacy_blocking_record_capacity =
+                        (vertex_count + legacy_profile_sample_rate - 1) /
+                            legacy_profile_sample_rate + 1;
+                    if (legacy_profile_min_samples_per_level != 0) {
+                        legacy_blocking_record_capacity = std::max<uint64_t>(
+                            legacy_blocking_record_capacity,
+                            static_cast<uint64_t>(
+                                legacy_profile_min_samples_per_level) + 1);
+                    }
+                    cuda_err_chk(cudaMalloc(&legacy_blocking_profile_d,
+                                            sizeof(LegacyBlockingProfileSummary)));
+                    cuda_err_chk(cudaMalloc(&legacy_blocking_records_d,
+                                            legacy_blocking_record_capacity *
+                                                sizeof(LegacyBlockingWarpProfile)));
+                }
+             }
             h_range = new range_t<uint64_t>((uint64_t)0,
                                             (uint64_t)edge_count,
                                             backing_page,
@@ -2294,9 +2488,18 @@ int main(int argc, char *argv[]) {
                                          sizeof(uint64_t)));
                  cuda_err_chk(cudaMemset(legacy_pending_polls_d, 0,
                                          sizeof(uint64_t)));
+                 cuda_err_chk(cudaMemset(legacy_busy_page_wait_events_d, 0,
+                                         sizeof(uint64_t)));
+                 cuda_err_chk(cudaMemset(legacy_dirty_eviction_writebacks_d, 0,
+                                         sizeof(uint64_t)));
                  cuda_err_chk(cudaMemset(legacy_fill_bitmap_d, 0,
                                          legacy_fill_bitmap_words *
                                              sizeof(uint32_t)));
+                 if (legacy_blocking_profile_d != nullptr) {
+                     cuda_err_chk(cudaMemset(
+                         legacy_blocking_profile_d, 0,
+                         sizeof(LegacyBlockingProfileSummary)));
+                 }
              }
              cuda_err_chk(cudaDeviceSynchronize());
 #ifdef BAM_ENABLE_NVMF_REMOTE
@@ -2314,15 +2517,28 @@ int main(int argc, char *argv[]) {
 
              // Run BFS
              changed_h = 1;
+             LegacyBlockingProfileSummary legacy_level_profile_previous = {};
 
              //printf("Hash Stride: %llu Coarse: %llu\n", (settings.stride), settings.coarse);
              
              do {
                  uint64_t active = changed_h;
+                 uint32_t level_profile_sample_rate =
+                     legacy_profile_sample_rate;
+                 if (legacy_profile_sample_rate != 0 &&
+                     legacy_profile_min_samples_per_level != 0) {
+                     level_profile_sample_rate = static_cast<uint32_t>(
+                         (active + legacy_profile_min_samples_per_level - 1) /
+                         legacy_profile_min_samples_per_level);
+                     if (level_profile_sample_rate == 0) {
+                         level_profile_sample_rate = 1;
+                     }
+                 }
                  if (type == FRONTIER_COALESCE_PTR_PC) {
                      std::cout << "BFS Level Profile:"
                                << " level=" << level
                                << " frontier_size=" << active
+                               << " sample_rate=" << level_profile_sample_rate
                                << std::endl;
                  }
                  changed_h = 0;
@@ -2453,12 +2669,20 @@ int main(int argc, char *argv[]) {
                          curr_frontier_d = next_frontier_d;
                          next_frontier_d = tmp_front;
                          break;
-                     case FRONTIER_COALESCE_PTR_PC:
-                     {
+                 case FRONTIER_COALESCE_PTR_PC:
+                 {
                          numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
                          assert(numblocks <= 0xFFFFFFFF);
                          //printf("numblocks: %llu\t", numblocks);
-                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
+                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>(
+                             (unsigned int*)label_d, (unsigned int)level,
+                             vertex_count, vertexList_d, h_array->d_array_ptr,
+                             active, (unsigned long long int*)changed_d,
+                             curr_frontier_d, next_frontier_d,
+                             legacy_blocking_profile_d,
+                             legacy_blocking_records_d,
+                             level_profile_sample_rate,
+                             legacy_profile_seed);
                          tmp_front = curr_frontier_d;
                          curr_frontier_d = next_frontier_d;
                          next_frontier_d = tmp_front;
@@ -2516,6 +2740,31 @@ int main(int argc, char *argv[]) {
                  level++;
 
                  cuda_err_chk(cudaMemcpy(&changed_h, changed_d, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                 if (legacy_blocking_profile_d != nullptr) {
+                     LegacyBlockingProfileSummary current = {};
+                     cuda_err_chk(cudaMemcpy(&current,
+                                             legacy_blocking_profile_d,
+                                             sizeof(current),
+                                             cudaMemcpyDeviceToHost));
+#define LEVEL_DELTA(field) (current.field - legacy_level_profile_previous.field)
+                     std::cout << "BFS Level Metrics:"
+                               << " level=" << (level - 1)
+                               << " frontier_size=" << active
+                               << " sampled_warps=" << LEVEL_DELTA(sampled_warps)
+                               << " sampled_edges=" << LEVEL_DELTA(sampled_edges)
+                               << " blocked_warps=" << LEVEL_DELTA(warps_with_blocking_miss)
+                               << " blocked_suffix_edges=" << LEVEL_DELTA(edges_behind_first_blocking_miss)
+                               << " total_cycles=" << LEVEL_DELTA(total_cycles)
+                               << " compute_cycles=" << LEVEL_DELTA(bfs_compute_cycles)
+                               << " cache_access_cycles=" << LEVEL_DELTA(cache_access_cycles)
+                               << " miss_submit_cycles=" << LEVEL_DELTA(miss_submit_cycles)
+                               << " remote_wait_cycles=" << LEVEL_DELTA(remote_wait_cycles)
+                               << " coalesced_wait_cycles=" << LEVEL_DELTA(coalesced_wait_cycles)
+                               << " control_cycles=" << LEVEL_DELTA(frontier_control_cycles)
+                               << std::endl;
+#undef LEVEL_DELTA
+                     legacy_level_profile_previous = current;
+                 }
                  //auto end = std::chrono::system_clock::now();
                  //if(mem == BAFS_DIRECT) {
                  //     h_array->print_reset_stats();
@@ -2568,6 +2817,9 @@ int main(int argc, char *argv[]) {
              uint64_t legacy_repeated_page_fills = 0;
              uint64_t legacy_cache_evictions = 0;
              uint64_t legacy_pending_polls = 0;
+             uint64_t legacy_busy_page_wait_events = 0;
+             uint64_t legacy_dirty_eviction_writebacks = 0;
+             LegacyBlockingProfileSummary legacy_blocking_profile = {};
              if (type == FRONTIER_COALESCE_PTR_PC) {
                  cuda_err_chk(cudaMemcpy(&legacy_submit_retry_cycles,
                                          h_pc->pdt.legacy_submit_retry_cycles,
@@ -2587,6 +2839,19 @@ int main(int argc, char *argv[]) {
                  cuda_err_chk(cudaMemcpy(&legacy_pending_polls,
                                          legacy_pending_polls_d,
                                          sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                 cuda_err_chk(cudaMemcpy(&legacy_busy_page_wait_events,
+                                         legacy_busy_page_wait_events_d,
+                                         sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                 cuda_err_chk(cudaMemcpy(&legacy_dirty_eviction_writebacks,
+                                         legacy_dirty_eviction_writebacks_d,
+                                         sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                 if (legacy_blocking_profile_d != nullptr) {
+                     cuda_err_chk(cudaMemcpy(
+                         &legacy_blocking_profile,
+                         legacy_blocking_profile_d,
+                         sizeof(legacy_blocking_profile),
+                         cudaMemcpyDeviceToHost));
+                 }
              }
 
              if (settings.verify) {
@@ -2610,8 +2875,11 @@ int main(int argc, char *argv[]) {
              }
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
-             uint64_t remote_page_reads = 0;
-             uint64_t remote_payload_bytes = 0;
+             uint64_t remote_request_issues = 0;
+             uint64_t remote_read_issues = 0;
+             uint64_t remote_write_issues = 0;
+             uint64_t remote_other_issues = 0;
+             uint64_t remote_completed_payload_bytes = 0;
              uint64_t remote_try_finish_pending = 0;
              uint64_t remote_retry_eagain = 0;
              uint64_t remote_submit_lock_eagain = 0;
@@ -2624,15 +2892,21 @@ int main(int argc, char *argv[]) {
                                                   &remote_completed_after);
                  remote_debug_after =
                      h_pc->snapshot_remote_debug_counters();
-                 remote_page_reads = remote_debug_after.issue_count -
-                                     remote_debug_before.issue_count;
-                 uint64_t completed_reads = 0;
+                 remote_request_issues = remote_debug_after.issue_count -
+                                         remote_debug_before.issue_count;
+                 remote_read_issues = remote_debug_after.read_issue_count -
+                                      remote_debug_before.read_issue_count;
+                 remote_write_issues = remote_debug_after.write_issue_count -
+                                       remote_debug_before.write_issue_count;
+                 remote_other_issues = remote_debug_after.other_issue_count -
+                                       remote_debug_before.other_issue_count;
+                 uint64_t completed_operations = 0;
                  for (size_t worker = 0;
                       worker < remote_completed_after.size(); ++worker) {
-                     completed_reads += remote_completed_after[worker] -
-                                        remote_completed_before[worker];
+                     completed_operations += remote_completed_after[worker] -
+                                             remote_completed_before[worker];
                  }
-                 remote_payload_bytes = completed_reads * pc_page_size;
+                 remote_completed_payload_bytes = completed_operations * pc_page_size;
                  remote_try_finish_pending =
                      remote_debug_after.try_finish_pending_count -
                      remote_debug_before.try_finish_pending_count;
@@ -2665,8 +2939,11 @@ int main(int argc, char *argv[]) {
                  }
              }
 #else
-             const uint64_t remote_page_reads = 0;
-             const uint64_t remote_payload_bytes = 0;
+             const uint64_t remote_request_issues = 0;
+             const uint64_t remote_read_issues = 0;
+             const uint64_t remote_write_issues = 0;
+             const uint64_t remote_other_issues = 0;
+             const uint64_t remote_completed_payload_bytes = 0;
              const uint64_t remote_try_finish_pending = 0;
              const uint64_t remote_retry_eagain = 0;
              const uint64_t remote_submit_lock_eagain = 0;
@@ -2698,8 +2975,16 @@ int main(int argc, char *argv[]) {
                        << " traversed_edges=" << traversed_edges
                        << " reached_vertices=" << reached_vertices
                        << " levels=" << iter
-                       << " remote_page_reads=" << remote_page_reads
-                       << " remote_payload_bytes=" << remote_payload_bytes
+                       << " remote_request_issues=" << remote_request_issues
+                       << " remote_read_issues=" << remote_read_issues
+                       << " remote_write_issues=" << remote_write_issues
+                       << " remote_other_issues=" << remote_other_issues
+                       /* Compatibility alias used by existing end-to-end
+                        * summarizers.  Unlike the former total issue count,
+                        * this now contains READ commands only. */
+                       << " remote_page_reads=" << remote_read_issues
+                       << " remote_completed_payload_bytes="
+                       << remote_completed_payload_bytes
                        << " remote_try_finish_pending="
                        << remote_try_finish_pending
                        << " remote_retry_eagain=" << remote_retry_eagain
@@ -2746,6 +3031,52 @@ int main(int argc, char *argv[]) {
                        << legacy_cache_evictions
                        << " legacy_pending_polls="
                        << legacy_pending_polls
+                       << " legacy_busy_page_wait_events="
+                       << legacy_busy_page_wait_events
+                       << " legacy_dirty_eviction_writebacks="
+                       << legacy_dirty_eviction_writebacks
+                       << " legacy_profile_sample_rate="
+                       << legacy_profile_sample_rate
+                       << " legacy_profile_min_samples_per_level="
+                       << legacy_profile_min_samples_per_level
+                       << " legacy_profile_seed="
+                       << legacy_profile_seed
+                       << " legacy_profile_sampled_warps="
+                       << legacy_blocking_profile.sampled_warps
+                       << " legacy_profile_sampled_edges="
+                       << legacy_blocking_profile.sampled_edges
+                       << " legacy_profile_blocked_warps="
+                       << legacy_blocking_profile.warps_with_blocking_miss
+                       << " legacy_profile_blocked_suffix_edges="
+                       << legacy_blocking_profile.edges_behind_first_blocking_miss
+                       << " legacy_profile_total_cycles="
+                       << legacy_blocking_profile.total_cycles
+                       << " legacy_profile_compute_cycles="
+                       << legacy_blocking_profile.bfs_compute_cycles
+                       << " legacy_profile_cache_hit_access_cycles="
+                       << legacy_blocking_profile.cache_access_cycles
+                       << " legacy_profile_miss_submit_cycles="
+                       << legacy_blocking_profile.miss_submit_cycles
+                       << " legacy_profile_remote_wait_cycles="
+                       << legacy_blocking_profile.remote_wait_cycles
+                       << " legacy_profile_coalesced_wait_cycles="
+                       << legacy_blocking_profile.coalesced_wait_cycles
+                       << " legacy_profile_control_cycles="
+                       << legacy_blocking_profile.frontier_control_cycles
+                       << " legacy_profile_suffix_1="
+                       << legacy_blocking_profile.blocked_suffix_histogram[0]
+                       << " legacy_profile_suffix_2_4="
+                       << legacy_blocking_profile.blocked_suffix_histogram[1]
+                       << " legacy_profile_suffix_5_16="
+                       << legacy_blocking_profile.blocked_suffix_histogram[2]
+                       << " legacy_profile_suffix_17_64="
+                       << legacy_blocking_profile.blocked_suffix_histogram[3]
+                       << " legacy_profile_suffix_65_256="
+                       << legacy_blocking_profile.blocked_suffix_histogram[4]
+                       << " legacy_profile_suffix_257_1024="
+                       << legacy_blocking_profile.blocked_suffix_histogram[5]
+                       << " legacy_profile_suffix_gt_1024="
+                       << legacy_blocking_profile.blocked_suffix_histogram[6]
                        << std::endl;
              if(iter > 1){
                  printf("run %*d: ", 3, i);
@@ -2790,8 +3121,16 @@ int main(int argc, char *argv[]) {
              cuda_err_chk(cudaFree(legacy_cache_evictions_d));
          if (legacy_pending_polls_d != nullptr)
              cuda_err_chk(cudaFree(legacy_pending_polls_d));
+         if (legacy_busy_page_wait_events_d != nullptr)
+             cuda_err_chk(cudaFree(legacy_busy_page_wait_events_d));
+         if (legacy_dirty_eviction_writebacks_d != nullptr)
+             cuda_err_chk(cudaFree(legacy_dirty_eviction_writebacks_d));
          if (legacy_fill_bitmap_d != nullptr)
              cuda_err_chk(cudaFree(legacy_fill_bitmap_d));
+         if (legacy_blocking_profile_d != nullptr)
+             cuda_err_chk(cudaFree(legacy_blocking_profile_d));
+         if (legacy_blocking_records_d != nullptr)
+             cuda_err_chk(cudaFree(legacy_blocking_records_d));
          if (curr_frontier_d != nullptr)
              cuda_err_chk(cudaFree(curr_frontier_d));
          if (next_frontier_d != nullptr)
