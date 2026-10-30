@@ -1,12 +1,19 @@
-cmake_minimum_required (VERSION 3.1)
+cmake_minimum_required (VERSION 3.18)
 project (grafio LANGUAGES CUDA C CXX)
 
 set (CMAKE_C_STANDARD 99)
 set (CMAKE_CXX_STANDARD 17)
+set (CMAKE_CUDA_STANDARD 17)
+set (CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+if (DEFINED no_cuda)
+    message (WARNING "no_cuda=${no_cuda} has been removed: Grafio always requires CUDA. Ignoring the stale cache entry.")
+    unset (no_cuda CACHE)
+endif ()
 
 set (THREADS_PREFER_PTHREAD_FLAG ON)
 find_package (Threads REQUIRED)
-find_package (CUDA 8.0)
+find_package (CUDAToolkit REQUIRED)
 
 
 
@@ -25,7 +32,6 @@ set (no_smartio_samples true CACHE BOOL "Do not use SISCI for examples")
 set (no_smartio_benchmarks true CACHE BOOL "Do not use SISCI for benchmarks")
 set (no_smartio true CACHE BOOL "Do not use SISCI for library or examples")
 set (no_module false CACHE BOOL "Do not build kernel module")
-set (no_cuda false CACHE BOOL "Do not build library with CUDA support")
 set (no_cc false CACHE BOOL "Do not assume cache-coherent architecture")
 set (no_fio true CACHE BOOL "Do not build FIO plugin")
 set (BUILD_SHARED_LIBS true CACHE BOOL "Build shared library, set to false for static")
@@ -35,11 +41,8 @@ if (no_smartio)
     set (no_smartio_benchmarks true)
 endif ()
 
-# Set global compiler flags
-set (GPU_ARCHS "" CACHE INTERNAL "" FORCE)
-foreach (arch ${nvidia_archs})
-    string (CONCAT GPU_ARCHS ${GPU_ARCHS} " -gencode arch=compute_${arch},code=sm_${arch}")
-endforeach ()
+# Grafio is CUDA-only. CMake validates these architectures for every CUDA target.
+set (CMAKE_CUDA_ARCHITECTURES "${nvidia_archs}")
 
 set (convert_warnings implicit-function-declaration incompatible-pointer-types int-conversion return-type unused-function unused-variable)
 set (flags "")
@@ -52,39 +55,32 @@ set (CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O2" CACHE INTERNAL "" FORC
 set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -std=c++17" CACHE INTERNAL "" FORCE)
 set (CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_DEBUG} -g -DDEBUG " CACHE INTERNAL "" FORCE)
 set (CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O2 -std=c++17" CACHE INTERNAL "" FORCE)
-set (CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -lineinfo -D__CUDA__ -D__CUDACC__ -O3;-std=c++17;${GPU_ARCHS}")
-set (CUDA_NVCC_FLAGS_RELEASE "${CMAKE_NVCC_FLAGS_RELEASE} -O2" CACHE INTERNAL "" FORCE)
-
 if (no_cc)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D__NO_COHERENCE__")
     set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} -D__NO_COHERENCE__")
-    set(CCUDA_NVCC_FLAGS "${CMAKE_C_FLAGS} -D__NO_COHERENCE__")
 endif ()
 
 
 # Try to find Nvidia driver
-if (CUDA_FOUND AND NOT no_cuda)
+# Try to find Nvidia headers (will choose the newest version)
+file (GLOB_RECURSE driver_paths "/usr/src/nvidia-*/nv-p2p.h")
+string (REPLACE "nv-p2p.h" "" driver_paths "${driver_paths}")
+if (driver_paths)
+    list (REVERSE driver_paths)
+endif ()
 
-    # Try to find Nvidia headers (will choose the newest version)
-    file (GLOB_RECURSE driver_paths "/usr/src/nvidia-*/nv-p2p.h")
-    string (REPLACE "nv-p2p.h" "" driver_paths "${driver_paths}")
-    if (driver_paths)
-        list (REVERSE driver_paths)
-    endif ()
+find_path (driver_include NAMES "nv-p2p.h" PATHS "${NVIDIA}" ${driver_paths})
+set (driver_dir "${driver_include}")
 
-    find_path (driver_include NAMES "nv-p2p.h" PATHS "${NVIDIA}" ${driver_paths})
-    set (driver_dir "${driver_include}")
+# Find Nvidia driver symbols
+if (NOT EXISTS "${driver_dir}/Module.symvers")
+    get_filename_component (driver_dir "${driver_dir}" DIRECTORY)
+endif ()
 
-    # Find Nvidia driver symbols
-    if (NOT EXISTS "${driver_dir}/Module.symvers")
-        get_filename_component (driver_dir "${driver_dir}" DIRECTORY)
-    endif ()
-
-    if ("${driver_dir}" STREQUAL "")
-        message(STATUS "No NVIDIA driver symbols found")
-    else ()
-        message(STATUS "Using NVIDIA driver found in ${driver_dir}")
-    endif ()
+if ("${driver_dir}" STREQUAL "")
+    message(STATUS "No NVIDIA driver symbols found")
+else ()
+    message(STATUS "Using NVIDIA driver found in ${driver_dir}")
 endif ()
 
 
@@ -141,35 +137,36 @@ endif ()
 
 
 # Create NVME library target
-CUDA_ADD_LIBRARY (libnvm ${libnvm_source} ${libnvm_linux_source}) # TODO: add check for OS
-target_include_directories (libnvm PRIVATE "${libnvm_root}")
-target_link_libraries(libnvm ${CUDA_LIBRARIES})
+add_library (libnvm ${libnvm_source} ${libnvm_linux_source}) # TODO: add check for OS
+set (cuda_toolkit_include_dirs ${CUDAToolkit_INCLUDE_DIRS})
+foreach (cuda_extra_include
+        "${CUDAToolkit_TARGET_DIR}/include"
+        "${CUDAToolkit_TARGET_DIR}/include/cccl")
+    if (EXISTS "${cuda_extra_include}")
+        list (APPEND cuda_toolkit_include_dirs "${cuda_extra_include}")
+    endif ()
+endforeach ()
+list (REMOVE_DUPLICATES cuda_toolkit_include_dirs)
+target_include_directories (libnvm
+    PUBLIC ${cuda_toolkit_include_dirs}
+    PRIVATE "${libnvm_root}")
+target_link_libraries(libnvm PRIVATE CUDA::cudart)
 
 if (sisci_include AND sisci_lib AND NOT no_smartio)
     target_sources (libnvm PRIVATE ${libnvm_dis_source})
     target_compile_definitions (libnvm PRIVATE _REENTRANT _SISCI __DIS_CLUSTER__)
-    target_link_libraries (libnvm ${sisci_lib} Threads::Threads)
+    target_link_libraries (libnvm PRIVATE ${sisci_lib} Threads::Threads)
     message (STATUS "Configuring libnvm with SmartIO")
 
 else ()
-    target_link_libraries (libnvm Threads::Threads)
+    target_link_libraries (libnvm PRIVATE Threads::Threads)
     message (STATUS "Configuring libnvm without SmartIO")
 
 endif ()
 
 
 
-if (CUDA_FOUND AND NOT no_cuda)
-    foreach (cuda_extra_include
-            "${CUDA_TOOLKIT_ROOT_DIR}/targets/x86_64-linux/include"
-            "${CUDA_TOOLKIT_ROOT_DIR}/targets/x86_64-linux/include/cccl")
-        if (EXISTS "${cuda_extra_include}")
-            include_directories ("${cuda_extra_include}")
-        endif ()
-    endforeach ()
-
-    target_compile_definitions(libnvm PRIVATE _CUDA __CUDA__)
-endif ()
+target_compile_definitions(libnvm PRIVATE _CUDA __CUDA__)
 
 # Set name of library
 #set_target_properties (libnvm PROPERTIES OUTPUT_NAME "${CMAKE_PROJECT_NAME}")
@@ -185,32 +182,30 @@ install (TARGETS libnvm DESTINATION "lib")
 if (NOT no_module)
     set (module_symbols "")
 
-    if (CUDA_FOUND AND NOT no_cuda)
-        set (nvidia_version "")
-        if (EXISTS "${driver_dir}/dkms.conf")
-            file (STRINGS "${driver_dir}/dkms.conf" dkms_package_version REGEX "^PACKAGE_VERSION=")
-            string (REGEX REPLACE ".*PACKAGE_VERSION=\"?([^\"]+)\"?.*" "\\1" nvidia_version "${dkms_package_version}")
-        endif ()
-
-        if ("${nvidia_version}" STREQUAL "" AND driver_dir MATCHES "nvidia-([0-9.]+)")
-            set (nvidia_version "${CMAKE_MATCH_1}")
-        endif ()
-
-        set (dkms_module_symbols "")
-        if (NOT "${nvidia_version}" STREQUAL "")
-            set (dkms_module_symbols "/var/lib/dkms/nvidia/${nvidia_version}/${running_kernel}/x86_64/module/Module.symvers")
-        endif ()
-
-        if (EXISTS "${dkms_module_symbols}")
-            set (module_symbols "${dkms_module_symbols}")
-            message(STATUS "Using NVIDIA DKMS symbols ${module_symbols}")
-        elseif (EXISTS "${driver_dir}/Module.symvers")
-            set (module_symbols "${driver_dir}/Module.symvers")
-            message(STATUS "Using NVIDIA source symbols ${module_symbols}")
-        endif ()
+    set (nvidia_version "")
+    if (EXISTS "${driver_dir}/dkms.conf")
+        file (STRINGS "${driver_dir}/dkms.conf" dkms_package_version REGEX "^PACKAGE_VERSION=")
+        string (REGEX REPLACE ".*PACKAGE_VERSION=\"?([^\"]+)\"?.*" "\\1" nvidia_version "${dkms_package_version}")
     endif ()
 
-    if (CUDA_FOUND AND NOT no_cuda AND NOT "${module_symbols}" STREQUAL "")
+    if ("${nvidia_version}" STREQUAL "" AND driver_dir MATCHES "nvidia-([0-9.]+)")
+        set (nvidia_version "${CMAKE_MATCH_1}")
+    endif ()
+
+    set (dkms_module_symbols "")
+    if (NOT "${nvidia_version}" STREQUAL "")
+        set (dkms_module_symbols "/var/lib/dkms/nvidia/${nvidia_version}/${running_kernel}/x86_64/module/Module.symvers")
+    endif ()
+
+    if (EXISTS "${dkms_module_symbols}")
+        set (module_symbols "${dkms_module_symbols}")
+        message(STATUS "Using NVIDIA DKMS symbols ${module_symbols}")
+    elseif (EXISTS "${driver_dir}/Module.symvers")
+        set (module_symbols "${driver_dir}/Module.symvers")
+        message(STATUS "Using NVIDIA source symbols ${module_symbols}")
+    endif ()
+
+    if (NOT "${module_symbols}" STREQUAL "")
         set (module_ccflags "-D_CUDA -I${driver_include} -I${libnvm_root} -I${libnvm_root}/linux")
         message(STATUS "Configuring kernel module with CUDA")
     else ()
@@ -290,27 +285,26 @@ endmacro ()
 # Make benchmark target
 # We assume all benchmarks are CUDA programs
 macro (make_benchmark target binary_name files)
-    if (CUDA_FOUND AND NOT no_cuda)
-        cuda_add_executable (${target} EXCLUDE_FROM_ALL ${files} OPTIONS ${GPU_ARCHS} -D__CUDA__) # Ugly bugly
-        target_compile_definitions (${target} PRIVATE __CUDA__)
+    add_executable (${target} EXCLUDE_FROM_ALL ${files})
+    target_compile_options (${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_compile_definitions (${target} PRIVATE __CUDA__)
 
-        add_dependencies (${target} libnvm)
-        target_link_libraries (${target} libnvm)
-        target_link_libraries (${target} ${CUDA_LIBRARIES})
-        set_target_properties (${target} PROPERTIES OUTPUT_NAME "nvm-${binary_name}")
+    add_dependencies (${target} libnvm)
+    target_link_libraries (${target} PRIVATE libnvm CUDA::cudart)
+    set_target_properties (${target} PROPERTIES OUTPUT_NAME "nvm-${binary_name}")
 
-        list (APPEND benchmark_targets "${target}")
-        set (benchmark_targets "${benchmark_targets}" PARENT_SCOPE)
-    endif ()
+    list (APPEND benchmark_targets "${target}")
+    set (benchmark_targets "${benchmark_targets}" PARENT_SCOPE)
 endmacro ()
 
 macro (make_sisci_benchmark target binary_name files)
-    if (CUDA_FOUND AND NOT no_cuda AND sisci_include AND sisci_lib AND NOT (no_smartio OR no_smartio_benchmarks))
-        cuda_add_executable (${target} ${files} EXCLUDE_FROM_ALL OPTIONS ${GPU_ARCHS} -D__CUDA__ -D__DIS_CLUSTER__ -D_REENTRANT)
+    if (sisci_include AND sisci_lib AND NOT (no_smartio OR no_smartio_benchmarks))
+        add_executable (${target} EXCLUDE_FROM_ALL ${files})
+        target_compile_options (${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
         target_compile_definitions(${target} PRIVATE __DIS_CLUSTER__ __CUDA__ _REENTRANT)
 
         add_dependencies (${target} libnvm)
-        target_link_libraries (${target} libnvm ${sisci_lib})
+        target_link_libraries (${target} PRIVATE libnvm CUDA::cudart ${sisci_lib})
         set_target_properties (${target} PROPERTIES OUTPUT_NAME "nvm-${binary_name}")
 
         list (APPEND benchmark_targets "${target}")
@@ -356,20 +350,18 @@ if (NOT no_fio AND sisci_include AND sisci_lib)
 endif ()
 
 # Add individual benchmarks
-if (CUDA_FOUND AND NOT no_cuda)
-  add_subdirectory ("${benchmarks_root}/array")
-  add_subdirectory ("${benchmarks_root}/iodepth-block")
-  add_subdirectory ("${benchmarks_root}/block")
-  add_subdirectory ("${benchmarks_root}/readwrite")
-  add_subdirectory ("${benchmarks_root}/bfs")
-  add_subdirectory ("${benchmarks_root}/gds-bfs")
-  add_subdirectory ("${benchmarks_root}/cc")
-  add_subdirectory ("${benchmarks_root}/pagerank")
-  add_subdirectory ("${benchmarks_root}/sssp")
-  add_subdirectory ("${benchmarks_root}/sssp_float")
-  add_subdirectory ("${benchmarks_root}/pattern")
-  add_subdirectory ("${benchmarks_root}/cache")
-  add_subdirectory ("${benchmarks_root}/vectoradd")
-  #add_subdirectory ("${benchmarks_root}/scan")
-  add_custom_target (benchmarks DEPENDS ${benchmark_targets})
-endif ()
+add_subdirectory ("${benchmarks_root}/array")
+add_subdirectory ("${benchmarks_root}/iodepth-block")
+add_subdirectory ("${benchmarks_root}/block")
+add_subdirectory ("${benchmarks_root}/readwrite")
+add_subdirectory ("${benchmarks_root}/bfs")
+add_subdirectory ("${benchmarks_root}/gds-bfs")
+add_subdirectory ("${benchmarks_root}/cc")
+add_subdirectory ("${benchmarks_root}/pagerank")
+add_subdirectory ("${benchmarks_root}/sssp")
+add_subdirectory ("${benchmarks_root}/sssp_float")
+add_subdirectory ("${benchmarks_root}/pattern")
+add_subdirectory ("${benchmarks_root}/cache")
+add_subdirectory ("${benchmarks_root}/vectoradd")
+#add_subdirectory ("${benchmarks_root}/scan")
+add_custom_target (benchmarks DEPENDS ${benchmark_targets})

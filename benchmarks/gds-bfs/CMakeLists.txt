@@ -1,8 +1,8 @@
-cmake_minimum_required(VERSION 3.1)
-
 find_library(CUFILE_LIBRARY cufile HINTS /usr/local/cuda/lib64 REQUIRED)
-cuda_add_executable(gds-bfs EXCLUDE_FROM_ALL main.cu OPTIONS ${GPU_ARCHS})
-target_link_libraries(gds-bfs ${CUDA_LIBRARIES} ${CUFILE_LIBRARY} Threads::Threads)
+add_executable(gds-bfs EXCLUDE_FROM_ALL main.cu)
+target_compile_options(gds-bfs PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+target_compile_definitions(gds-bfs PRIVATE __CUDA__)
+target_link_libraries(gds-bfs CUDA::cudart ${CUFILE_LIBRARY} Threads::Threads)
 set_target_properties(gds-bfs PROPERTIES OUTPUT_NAME "gds-bfs")
 add_custom_target(gds-bfs-benchmark DEPENDS gds-bfs)
 list(APPEND benchmark_targets gds-bfs)
