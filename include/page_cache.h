@@ -15,6 +15,7 @@
 #include "util.h"
 #include "host_util.h"
 #include "page_cache_stats.h"
+#include "page_cache_validation.h"
 #include "gpu_ioring.h"
 #include "nvm_types.h"
 #include "nvm_util.h"
@@ -3617,10 +3618,10 @@ struct page_cache_t {
         if (ps == 0 || np == 0) {
             throw error("page_cache_t: page size and page count must be non-zero");
         }
-        if ((ps & (ps - 1)) != 0) {
+        if (!grafio::page_cache_validation::is_power_of_two(ps)) {
             throw error("page_cache_t: page size must be a power of two");
         }
-        if (max_range == 0 || (max_range & (max_range - 1)) != 0) {
+        if (!grafio::page_cache_validation::is_power_of_two(max_range)) {
             throw error("page_cache_t: max_range must be a non-zero power of two");
         }
         if (has_local_controller && ctrls.empty()) {
@@ -3641,7 +3642,7 @@ struct page_cache_t {
         if (!has_local_controller && ps % remote_sector_size != 0) {
             throw error("page_cache_t: page_size must align to remote sector_size");
         }
-        if (np > std::numeric_limits<uint64_t>::max() / ps) {
+        if (!grafio::page_cache_validation::multiplication_fits_uint64(np, ps)) {
             throw error("page_cache_t: cache size overflows uint64_t");
         }
 

@@ -8,6 +8,12 @@
 # Repository configuration.
 !.gitignore
 
+# Continuous-integration workflow definitions.
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
+!.github/workflows/*.yaml
+
 # C source and header files.
 !*.c
 !*.h
@@ -55,6 +61,3 @@ cmake-build-*/
 # The project uses CUDA's native atomic implementation. Keep any legacy local
 # freestanding checkout out of the repository.
 include/freestanding/
-
-# GitHub issue and pull-request metadata is not used by this repository.
-.github/

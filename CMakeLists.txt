@@ -1,10 +1,23 @@
 cmake_minimum_required (VERSION 3.18)
+option (GRAFIO_BUILD_UNIT_TESTS_ONLY
+        "Configure only host-only unit tests; this does not build Grafio itself" OFF)
+
+if (GRAFIO_BUILD_UNIT_TESTS_ONLY)
+    project (grafio-unit-tests LANGUAGES CXX)
+    set (CMAKE_CXX_STANDARD 17)
+    set (CMAKE_CXX_STANDARD_REQUIRED ON)
+    include (CTest)
+    add_subdirectory (tests)
+    return ()
+endif ()
+
 project (grafio LANGUAGES CUDA C CXX)
 
 set (CMAKE_C_STANDARD 99)
 set (CMAKE_CXX_STANDARD 17)
 set (CMAKE_CUDA_STANDARD 17)
 set (CMAKE_CUDA_STANDARD_REQUIRED ON)
+include (CTest)
 
 if (DEFINED no_cuda)
     message (WARNING "no_cuda=${no_cuda} has been removed: Grafio always requires CUDA. Ignoring the stale cache entry.")
@@ -365,3 +378,7 @@ add_subdirectory ("${benchmarks_root}/cache")
 add_subdirectory ("${benchmarks_root}/vectoradd")
 #add_subdirectory ("${benchmarks_root}/scan")
 add_custom_target (benchmarks DEPENDS ${benchmark_targets})
+
+if (BUILD_TESTING)
+    add_subdirectory (tests)
+endif ()
