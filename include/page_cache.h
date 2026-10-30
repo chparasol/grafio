@@ -22,6 +22,8 @@
 #include "ctrl.h"
 #include <algorithm>
 #include <iostream>
+#include <memory>
+#include <vector>
 #include "nvm_parallel_queue.h"
 #include "nvm_cmd.h"
 #include <limits>
@@ -3058,10 +3060,10 @@ struct page_cache_t {
     //void* d_pc;
     //BufferPtr prp2_list_buf;
     //bool prps;
-    pages_t*   h_ranges;
-    uint64_t* h_ranges_page_starts;
-    uint64_t* h_ranges_page_counts;
-    data_dist_t* h_ranges_dists;
+    std::unique_ptr<pages_t[]> h_ranges;
+    std::unique_ptr<uint64_t[]> h_ranges_page_starts;
+    std::unique_ptr<uint64_t[]> h_ranges_page_counts;
+    std::unique_ptr<data_dist_t[]> h_ranges_dists;
     page_cache_d_t* d_pc_ptr;
 
     DmaPtr pages_dma;
@@ -3553,9 +3555,9 @@ struct page_cache_t {
         h_ranges_page_starts[range->rdt.range_id] = range->rdt.page_start;
         h_ranges_page_counts[range->rdt.range_id] = range->rdt.page_count;
         h_ranges_dists[range->rdt.range_id] = range->rdt.dist;
-        cuda_err_chk(cudaMemcpy(pdt.ranges_page_starts, h_ranges_page_starts, pdt.n_ranges * sizeof(uint64_t), cudaMemcpyHostToDevice));
-        cuda_err_chk(cudaMemcpy(pdt.ranges, h_ranges, pdt.n_ranges* sizeof(pages_t), cudaMemcpyHostToDevice));
-        cuda_err_chk(cudaMemcpy(pdt.ranges_dists, h_ranges_dists, pdt.n_ranges* sizeof(data_dist_t), cudaMemcpyHostToDevice));
+        cuda_err_chk(cudaMemcpy(pdt.ranges_page_starts, h_ranges_page_starts.get(), pdt.n_ranges * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        cuda_err_chk(cudaMemcpy(pdt.ranges, h_ranges.get(), pdt.n_ranges* sizeof(pages_t), cudaMemcpyHostToDevice));
+        cuda_err_chk(cudaMemcpy(pdt.ranges_dists, h_ranges_dists.get(), pdt.n_ranges* sizeof(data_dist_t), cudaMemcpyHostToDevice));
         sync_device_state();
 
     }
@@ -3861,12 +3863,9 @@ struct page_cache_t {
         pdt.page_size_log = std::log2(ps);
         ranges_buf = createBuffer(max_range * sizeof(pages_t), cudaDevice);
         pdt.ranges = (pages_t*)ranges_buf.get();
-        h_ranges = new pages_t[max_range];
-
-        h_ranges_page_starts = new uint64_t[max_range];
-        std::memset(h_ranges_page_starts, 0, max_range * sizeof(uint64_t));
-        h_ranges_page_counts = new uint64_t[max_range];
-        std::memset(h_ranges_page_counts, 0, max_range * sizeof(uint64_t));
+        h_ranges = std::make_unique<pages_t[]>(max_range);
+        h_ranges_page_starts = std::make_unique<uint64_t[]>(max_range);
+        h_ranges_page_counts = std::make_unique<uint64_t[]>(max_range);
 
         //pages_translation_buf = createBuffer(np * sizeof(uint32_t), cudaDevice);
         //pdt.page_translation = (uint32_t*)page_translation_buf.get();
@@ -3886,15 +3885,14 @@ struct page_cache_t {
         pdt.page_ticket =  (padded_struct_pc*)page_ticket_buf.get();
         cuda_err_chk(cudaMemset(pdt.page_ticket, 0, sizeof(padded_struct_pc)));
         //std::vector<padded_struct_pc> tps(np, FREE);
-        cache_page_t* tps = new cache_page_t[np];
+        std::vector<cache_page_t> tps(np);
         for (size_t i = 0; i < np; i++)
             tps[i].page_take_lock = FREE;
-        cuda_err_chk(cudaMemcpy(pdt.cache_pages, tps, np*sizeof(cache_page_t), cudaMemcpyHostToDevice));
-        delete[] tps;
+        cuda_err_chk(cudaMemcpy(pdt.cache_pages, tps.data(), np*sizeof(cache_page_t), cudaMemcpyHostToDevice));
 
         ranges_dists_buf = createBuffer(max_range * sizeof(data_dist_t), cudaDevice);
         pdt.ranges_dists = (data_dist_t*)ranges_dists_buf.get();
-        h_ranges_dists = new data_dist_t[max_range];
+        h_ranges_dists = std::make_unique<data_dist_t[]>(max_range);
 
         uint64_t cache_size = ps*np;
         if (!has_local_controller) {
@@ -3913,8 +3911,7 @@ struct page_cache_t {
             uint64_t how_many_in_one = ctrl->ctrl->page_size/ps;
             this->prp1_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp1 = (uint64_t*) this->prp1_buf.get();
-            uint64_t* temp = new uint64_t[how_many_in_one *  this->pages_dma.get()->n_ioaddrs];
-            std::memset(temp, 0, how_many_in_one *  this->pages_dma.get()->n_ioaddrs);
+            std::vector<uint64_t> temp(how_many_in_one * this->pages_dma.get()->n_ioaddrs);
 
             for (size_t i = 0; (i < this->pages_dma.get()->n_ioaddrs) ; i++) {
                 for (size_t j = 0; (j < how_many_in_one); j++) {
@@ -3922,8 +3919,7 @@ struct page_cache_t {
                     //std::cout << std::dec << "\ti: " << i << "\tj: " << j << "\tindex: "<< (i*how_many_in_one + j) << "\t" << std::hex << (((uint64_t)this->pages_dma.get()->ioaddrs[i]) + j*ps) << std::dec << std::endl;
                 }
             }
-            cuda_err_chk(cudaMemcpy(pdt.prp1, temp, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
-            delete[] temp;
+            cuda_err_chk(cudaMemcpy(pdt.prp1, temp.data(), np * sizeof(uint64_t), cudaMemcpyHostToDevice));
             //std::cout << "HERE1\n";
             //free(temp);
             //std::cout << "HERE2\n";
@@ -3936,20 +3932,15 @@ struct page_cache_t {
             this->prp2_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp2 = (uint64_t*) this->prp2_buf.get();
             //uint64_t* temp1 = (uint64_t*) malloc(np * sizeof(uint64_t));
-            uint64_t* temp1 = new uint64_t[np];
-            std::memset(temp1, 0, np * sizeof(uint64_t));
+            std::vector<uint64_t> temp1(np);
             //uint64_t* temp2 = (uint64_t*) malloc(np * sizeof(uint64_t));
-            uint64_t* temp2 = new uint64_t[np];
-            std::memset(temp2, 0, np * sizeof(uint64_t));
+            std::vector<uint64_t> temp2(np);
             for (size_t i = 0; i < np; i++) {
                 temp1[i] = ((uint64_t)this->pages_dma.get()->ioaddrs[i*2]);
                 temp2[i] = ((uint64_t)this->pages_dma.get()->ioaddrs[i*2+1]);
             }
-            cuda_err_chk(cudaMemcpy(pdt.prp1, temp1, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
-            cuda_err_chk(cudaMemcpy(pdt.prp2, temp2, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
-
-            delete[] temp1;
-            delete[] temp2;
+            cuda_err_chk(cudaMemcpy(pdt.prp1, temp1.data(), np * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            cuda_err_chk(cudaMemcpy(pdt.prp2, temp2.data(), np * sizeof(uint64_t), cudaMemcpyHostToDevice));
             pdt.prps = true;
         }
         else {
@@ -3963,12 +3954,9 @@ struct page_cache_t {
             this->prp_list_dma = createDma(ctrl->ctrl, NVM_PAGE_ALIGN(prp_list_size, 1UL << 16), cudaDevice);
             this->prp2_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp2 = (uint64_t*) this->prp2_buf.get();
-            uint64_t* temp1 = new uint64_t[np];
-            uint64_t* temp2 = new uint64_t[np];
-            uint64_t* temp3 = new uint64_t[prp_list_size / sizeof(uint64_t)];
-            std::memset(temp1, 0, np * sizeof(uint64_t));
-            std::memset(temp2, 0, np * sizeof(uint64_t));
-            std::memset(temp3, 0, prp_list_size);
+            std::vector<uint64_t> temp1(np);
+            std::vector<uint64_t> temp2(np);
+            std::vector<uint64_t> temp3(prp_list_size / sizeof(uint64_t));
             uint32_t how_many_in_one = ps /  ctrl->ctrl->page_size ;
             for (size_t i = 0; i < np; i++) {
                 temp1[i] = ((uint64_t) this->pages_dma.get()->ioaddrs[i*how_many_in_one]);
@@ -3988,13 +3976,9 @@ struct page_cache_t {
               }
             */
 
-            cuda_err_chk(cudaMemcpy(pdt.prp1, temp1, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
-            cuda_err_chk(cudaMemcpy(pdt.prp2, temp2, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
-            cuda_err_chk(cudaMemcpy(this->prp_list_dma.get()->vaddr, temp3, prp_list_size, cudaMemcpyHostToDevice));
-
-            delete[] temp1;
-            delete[] temp2;
-            delete[] temp3;
+            cuda_err_chk(cudaMemcpy(pdt.prp1, temp1.data(), np * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            cuda_err_chk(cudaMemcpy(pdt.prp2, temp2.data(), np * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            cuda_err_chk(cudaMemcpy(this->prp_list_dma.get()->vaddr, temp3.data(), prp_list_size, cudaMemcpyHostToDevice));
             pdt.prps = true;
         }
         }
@@ -4006,12 +3990,7 @@ struct page_cache_t {
 
     }
 
-    ~page_cache_t() {
-        delete[] h_ranges;
-        delete[] h_ranges_page_starts;
-        delete[] h_ranges_page_counts;
-        delete[] h_ranges_dists;
-    }
+    ~page_cache_t() = default;
 
 
 
@@ -4165,14 +4144,13 @@ range_t<T>::range_t(uint64_t is, uint64_t count, uint64_t ps, uint64_t pc, uint6
     pages_buff = createBuffer(s * sizeof(data_page_t), cudaDevice);
     rdt.pages = (pages_t) pages_buff.get();
     //std::vector<padded_struct_pc> ts(s, INVALID);
-    data_page_t* ts = new data_page_t[s];
+    std::vector<data_page_t> ts(s);
     for (size_t i = 0; i < s; i++) {
         ts[i].state = INVALID;
     }
     ////printf("S value: %llu\n", (unsigned long long)s);
     cuda_err_chk(cudaMemcpy(rdt.pages//_states
-                            , ts, s * sizeof(data_page_t), cudaMemcpyHostToDevice));
-    delete[] ts;
+                            , ts.data(), s * sizeof(data_page_t), cudaMemcpyHostToDevice));
 
     //page_addresses_buff = createBuffer(s * sizeof(uint32_t), cudaDevice);
     //rdt.page_addresses = (uint32_t*) page_addresses_buff.get();
