@@ -1,0 +1,27 @@
+#ifndef BAM_SIMT_ATOMIC_COMPAT_H
+#define BAM_SIMT_ATOMIC_COMPAT_H
+
+#include <cuda/atomic>
+
+namespace simt {
+
+using thread_scope = cuda::thread_scope;
+
+static constexpr thread_scope thread_scope_system = cuda::thread_scope_system;
+static constexpr thread_scope thread_scope_device = cuda::thread_scope_device;
+static constexpr thread_scope thread_scope_block = cuda::thread_scope_block;
+static constexpr thread_scope thread_scope_thread = cuda::thread_scope_thread;
+
+template <class T, thread_scope Scope = thread_scope_system>
+using atomic = cuda::atomic<T, Scope>;
+
+using cuda::memory_order_relaxed;
+using cuda::memory_order_consume;
+using cuda::memory_order_acquire;
+using cuda::memory_order_release;
+using cuda::memory_order_acq_rel;
+using cuda::memory_order_seq_cst;
+
+}  // namespace simt
+
+#endif

@@ -24,6 +24,7 @@
 # CUDA source and header files.
 !*.cu
 !*.cuh
+!include/simt/atomic
 
 # CMake and Make build configuration.
 !CMakeLists.txt
@@ -51,7 +52,8 @@ build-*/
 cmake-build-*/
 **/CMakeFiles/
 
-# Do not track the bundled third-party freestanding source or its submodules.
+# The project uses CUDA's native atomic implementation. Keep any legacy local
+# freestanding checkout out of the repository.
 include/freestanding/
 
 # GitHub issue and pull-request metadata is not used by this repository.
