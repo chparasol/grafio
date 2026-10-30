@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/env_setup.sh"
 BIN="${BAM_SWEEP_BIN:-${ROOT_DIR}/build/bin/spdk-nvmf-block-bench}"
 WORKERS_LIST="${BAM_SWEEP_WORKERS:-8 16 24 32 36}"
 DEPTH="${BAM_SWEEP_DEPTH:-4}"
@@ -13,7 +14,7 @@ FINE_RADIUS="${BAM_SWEEP_FINE_RADIUS:-128}"
 COARSE_REPEATS="${BAM_SWEEP_COARSE_REPEATS:-1}"
 FINE_REPEATS="${BAM_SWEEP_FINE_REPEATS:-3}"
 
-GPU="${BAM_SWEEP_GPU:-0}"
+GPU="${BAM_SWEEP_GPU:-${GPU}}"
 PAGES="${BAM_SWEEP_PAGES:-4096}"
 PAGE_SIZE="${BAM_SWEEP_PAGE_SIZE:-4096}"
 CLI_THREADS="${BAM_SWEEP_CLI_THREADS:-4096}"
@@ -23,7 +24,7 @@ TOTAL_BYTES="${BAM_SWEEP_TOTAL_BYTES:-8589934592}"
 RANDOM_ACCESS="${BAM_SWEEP_RANDOM:-false}"
 ACCESS_TYPE="${BAM_SWEEP_ACCESS_TYPE:-1}"
 
-REMOTE_TRID="${BAM_SWEEP_REMOTE_TRID:-trtype:rdma adrfam:ipv4 traddr:89.72.32.1 trsvcid:4420 subnqn:nqn.2025-09.io.spdk:cn1}"
+REMOTE_TRID="${BAM_SWEEP_REMOTE_TRID:-${TRID:-}}"
 REMOTE_NSID="${BAM_SWEEP_REMOTE_NSID:-1}"
 REMOTE_QUEUE_DEPTH="${BAM_SWEEP_REMOTE_QUEUE_DEPTH:-256}"
 REMOTE_QUEUE_REQUESTS="${BAM_SWEEP_REMOTE_QUEUE_REQUESTS:-512}"
@@ -52,6 +53,11 @@ done
 
 if [[ ! -x "${BIN}" ]]; then
     echo "Benchmark binary is missing or not executable: ${BIN}" >&2
+    exit 1
+fi
+
+if [[ -z "${REMOTE_TRID}" ]]; then
+    echo "BAM_SWEEP_REMOTE_TRID or GRAFIO_REMOTE_TRID must be set." >&2
     exit 1
 fi
 

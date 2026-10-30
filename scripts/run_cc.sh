@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-set -x
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/env_setup.sh"
+DATA_DIR="${GRAFIO_DATA_DIR:?GRAFIO_DATA_DIR is required; set it in scripts/env.local.sh}"
 
 if [ $# -ne 3 ]
 then
@@ -11,10 +15,10 @@ fi
 
 NUMDATASET=4
 declare -a GraphFileArray=(
-"/home/vmailthody/data/GAP-kron.bel"
-"/home/vmailthody/data/GAP-urand.bel"
-"/home/vmailthody/data/com-Friendster.bel"
-"/home/vmailthody/data/MOLIERE_2016.bel"
+"${DATA_DIR}/GAP-kron.bel"
+"${DATA_DIR}/GAP-urand.bel"
+"${DATA_DIR}/com-Friendster.bel"
+"${DATA_DIR}/MOLIERE_2016.bel"
 )
 declare -a GraphFileOffset=(
 "$((1024*1024*1024*0))"
@@ -57,4 +61,3 @@ do
         done
     done
 done
-

@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/env_setup.sh"
+
 readonly CONFIRMATION="I_UNDERSTAND_TARGET_DATA_WILL_BE_OVERWRITTEN"
 readonly GIB=$((1024 * 1024 * 1024))
 
 BINARY="${BINARY:-./bin/nvm-readwrite-bench}"
-DATA_DIR="${DATA_DIR:-/home/vmailthody/data}"
+DATA_DIR="${DATA_DIR:-${GRAFIO_DATA_DIR:?GRAFIO_DATA_DIR is required; set it in scripts/env.local.sh}}"
 TARGET_CAPACITY_BYTES="${TARGET_CAPACITY_BYTES:-}"
 TARGET_DESCRIPTION="${TARGET_DESCRIPTION:-}"
 

@@ -46,6 +46,9 @@
 !benchmarks/**/*.sh
 !benchmarks/**/*.py
 
+# Per-machine Grafio settings can include paths and remote endpoint details.
+scripts/env.local.sh
+
 # Basic project documentation and licensing.
 !/README.md
 !/LICENSE
