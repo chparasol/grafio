@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <stdexcept>
+#include <limits>
 
 #include <nvm_ctrl.h>
 #include <nvm_types.h>
@@ -58,6 +59,19 @@
 
 using error = std::runtime_error;
 using std::string;
+
+static cudaError_t advise_gpu_memory(const void* pointer,
+                                     size_t bytes,
+                                     cudaMemoryAdvise advice,
+                                     int device)
+{
+#if CUDART_VERSION >= 13000
+    cudaMemLocation location = {cudaMemLocationTypeDevice, device};
+    return cudaMemAdvise(pointer, bytes, advice, location);
+#else
+    return cudaMemAdvise(pointer, bytes, advice, device);
+#endif
+}
 //const char* const ctrls_paths[] = {"/dev/libnvmpro0", "/dev/libnvmpro1", "/dev/libnvmpro2", "/dev/libnvmpro3", "/dev/libnvmpro4", "/dev/libnvmpro5", "/dev/libnvmpro6", "/dev/libnvmpro7"};
 //const char* const ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/libnvm2", "/dev/libnvm3", "/dev/libnvm4", "/dev/libnvm5", "/dev/libnvm6", "/dev/libnvm7", "/dev/libnvm8", "/dev/libnvm9"};
 const char* const ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/libnvm4", "/dev/libnvm9", "/dev/libnvm2", "/dev/libnvm3", "/dev/libnvm5", "/dev/libnvm6", "/dev/libnvm7", "/dev/libnvm8"};
@@ -253,10 +267,11 @@ int main(int argc, char *argv[]) {
         std::cout << "A: " << a_file_bin  << std::endl;
 
         uint64_t n_elems = settings.n_elems;
-        uint64_t n_elems_size = n_elems * sizeof(uint64_t);
+        if (n_elems > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
+            throw error("input size overflows size_t");
+        }
+        size_t n_elems_size = static_cast<size_t>(n_elems) * sizeof(uint64_t);
         printf("Total elements: %llu \n", n_elems);
-        uint64_t tmp; 
-        
         // Read files
         filea.open(a_file_bin.c_str(), std::ios::in | std::ios::binary);
         if (!filea.is_open()) {
@@ -264,9 +279,13 @@ int main(int argc, char *argv[]) {
             exit(1);
         };
 
-        filea.read((char*)(&tmp), 16);
+        char file_header[16];
+        filea.read(file_header, sizeof(file_header));
+        if (!filea) {
+            throw error("A file header read failed");
+        }
         if(mem != BAFS_DIRECT)
-            a_h = (uint64_t*)calloc(n_elems_size, sizeof(uint64_t));
+            a_h = (uint64_t*)calloc(n_elems, sizeof(uint64_t));
         if((mem!=BAFS_DIRECT) &&  (mem != UVM_DIRECT)){
              filea.read((char*)a_h, n_elems_size);
              filea.close();
@@ -287,7 +306,7 @@ int main(int argc, char *argv[]) {
                 {
                 cuda_err_chk(cudaMallocManaged((void**)&a_d, n_elems_size));
                 cuda_err_chk(cudaMemcpy(a_d, a_h, n_elems_size, cudaMemcpyHostToDevice));
-                cuda_err_chk(cudaMemAdvise(a_d, n_elems_size, cudaMemAdviseSetReadMostly, settings.cudaDevice));
+                cuda_err_chk(advise_gpu_memory(a_d, n_elems_size, cudaMemAdviseSetReadMostly, settings.cudaDevice));
                 break;
                 }
             case UVM_DIRECT:
@@ -306,7 +325,7 @@ int main(int argc, char *argv[]) {
                 uint64_t size_4k_aligned = count_4k_aligned * sizeof(uint64_t);
 
                 cuda_err_chk(cudaMallocManaged((void**)&a_d, size_4k_aligned));
-                cuda_err_chk(cudaMemAdvise(a_d, size_4k_aligned, cudaMemAdviseSetAccessedBy, settings.cudaDevice));
+                cuda_err_chk(advise_gpu_memory(a_d, size_4k_aligned, cudaMemAdviseSetAccessedBy, settings.cudaDevice));
                 high_resolution_clock::time_point ft1 = high_resolution_clock::now();
                
                 if (fread(a_d, sizeof(uint64_t), count_4k_aligned, fa_tmp)) {

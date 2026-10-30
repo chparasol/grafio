@@ -24,6 +24,7 @@
 #include <iostream>
 #include "nvm_parallel_queue.h"
 #include "nvm_cmd.h"
+#include <limits>
 
 #define FREE 2
 // enum locality {HIGH_SPATIAL, LOW_SPATIAL, MEDIUM_SPATIAL};
@@ -3614,6 +3615,12 @@ struct page_cache_t {
         if (ps == 0 || np == 0) {
             throw error("page_cache_t: page size and page count must be non-zero");
         }
+        if ((ps & (ps - 1)) != 0) {
+            throw error("page_cache_t: page size must be a power of two");
+        }
+        if (max_range == 0 || (max_range & (max_range - 1)) != 0) {
+            throw error("page_cache_t: max_range must be a non-zero power of two");
+        }
         if (has_local_controller && ctrls.empty()) {
             throw error("page_cache_t: local backend requires at least one controller");
         }
@@ -3883,7 +3890,7 @@ struct page_cache_t {
         for (size_t i = 0; i < np; i++)
             tps[i].page_take_lock = FREE;
         cuda_err_chk(cudaMemcpy(pdt.cache_pages, tps, np*sizeof(cache_page_t), cudaMemcpyHostToDevice));
-        delete tps;
+        delete[] tps;
 
         ranges_dists_buf = createBuffer(max_range * sizeof(data_dist_t), cudaDevice);
         pdt.ranges_dists = (data_dist_t*)ranges_dists_buf.get();
@@ -3916,7 +3923,7 @@ struct page_cache_t {
                 }
             }
             cuda_err_chk(cudaMemcpy(pdt.prp1, temp, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
-            delete temp;
+            delete[] temp;
             //std::cout << "HERE1\n";
             //free(temp);
             //std::cout << "HERE2\n";
@@ -3929,10 +3936,10 @@ struct page_cache_t {
             this->prp2_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp2 = (uint64_t*) this->prp2_buf.get();
             //uint64_t* temp1 = (uint64_t*) malloc(np * sizeof(uint64_t));
-            uint64_t* temp1 = new uint64_t[np * sizeof(uint64_t)];
+            uint64_t* temp1 = new uint64_t[np];
             std::memset(temp1, 0, np * sizeof(uint64_t));
             //uint64_t* temp2 = (uint64_t*) malloc(np * sizeof(uint64_t));
-            uint64_t* temp2 = new uint64_t[np * sizeof(uint64_t)];
+            uint64_t* temp2 = new uint64_t[np];
             std::memset(temp2, 0, np * sizeof(uint64_t));
             for (size_t i = 0; i < np; i++) {
                 temp1[i] = ((uint64_t)this->pages_dma.get()->ioaddrs[i*2]);
@@ -3941,20 +3948,24 @@ struct page_cache_t {
             cuda_err_chk(cudaMemcpy(pdt.prp1, temp1, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
             cuda_err_chk(cudaMemcpy(pdt.prp2, temp2, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
 
-            delete temp1;
-            delete temp2;
+            delete[] temp1;
+            delete[] temp2;
             pdt.prps = true;
         }
         else {
             this->prp1_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp1 = (uint64_t*) this->prp1_buf.get();
-            uint32_t prp_list_size =  ctrl->ctrl->page_size  * np;
+            if (np > std::numeric_limits<size_t>::max() / ctrl->ctrl->page_size) {
+                throw error("page_cache_t: PRP list size overflows size_t");
+            }
+            const size_t prp_list_size =
+                static_cast<size_t>(ctrl->ctrl->page_size) * static_cast<size_t>(np);
             this->prp_list_dma = createDma(ctrl->ctrl, NVM_PAGE_ALIGN(prp_list_size, 1UL << 16), cudaDevice);
             this->prp2_buf = createBuffer(np * sizeof(uint64_t), cudaDevice);
             pdt.prp2 = (uint64_t*) this->prp2_buf.get();
-            uint64_t* temp1 = new uint64_t[np * sizeof(uint64_t)];
-            uint64_t* temp2 = new uint64_t[np * sizeof(uint64_t)];
-            uint64_t* temp3 = new uint64_t[prp_list_size];
+            uint64_t* temp1 = new uint64_t[np];
+            uint64_t* temp2 = new uint64_t[np];
+            uint64_t* temp3 = new uint64_t[prp_list_size / sizeof(uint64_t)];
             std::memset(temp1, 0, np * sizeof(uint64_t));
             std::memset(temp2, 0, np * sizeof(uint64_t));
             std::memset(temp3, 0, prp_list_size);
@@ -3981,9 +3992,9 @@ struct page_cache_t {
             cuda_err_chk(cudaMemcpy(pdt.prp2, temp2, np * sizeof(uint64_t), cudaMemcpyHostToDevice));
             cuda_err_chk(cudaMemcpy(this->prp_list_dma.get()->vaddr, temp3, prp_list_size, cudaMemcpyHostToDevice));
 
-            delete temp1;
-            delete temp2;
-            delete temp3;
+            delete[] temp1;
+            delete[] temp2;
+            delete[] temp3;
             pdt.prps = true;
         }
         }
@@ -4161,7 +4172,7 @@ range_t<T>::range_t(uint64_t is, uint64_t count, uint64_t ps, uint64_t pc, uint6
     ////printf("S value: %llu\n", (unsigned long long)s);
     cuda_err_chk(cudaMemcpy(rdt.pages//_states
                             , ts, s * sizeof(data_page_t), cudaMemcpyHostToDevice));
-    delete ts;
+    delete[] ts;
 
     //page_addresses_buff = createBuffer(s * sizeof(uint32_t), cudaDevice);
     //rdt.page_addresses = (uint32_t*) page_addresses_buff.get();

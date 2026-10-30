@@ -32,6 +32,7 @@
 #include <sys/mman.h>
 #include <stdexcept>
 #include <memory>
+#include <limits>
 
 #include <nvm_ctrl.h>
 #include <nvm_types.h>
@@ -388,10 +389,11 @@ int main(int argc, char *argv[]) {
         std::cout << "A: " << a_file_bin  << std::endl;
 
         uint64_t n_elems = settings.n_elems;
-        uint64_t n_elems_size = n_elems * sizeof(uint64_t);
+        if (n_elems > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
+            throw error("input size overflows size_t");
+        }
+        size_t n_elems_size = static_cast<size_t>(n_elems) * sizeof(uint64_t);
         printf("Total elements: %llu \n", n_elems);
-        uint64_t tmp; 
-        
         // Read files
         filea.open(a_file_bin.c_str(), std::ios::in | std::ios::binary);
         if (!filea.is_open()) {
@@ -399,9 +401,13 @@ int main(int argc, char *argv[]) {
             exit(1);
         };
 
-        filea.read((char*)(&tmp), 16);
+        char file_header[16];
+        filea.read(file_header, sizeof(file_header));
+        if (!filea) {
+            throw error("A file header read failed");
+        }
         if(mem != BAFS_DIRECT)
-            a_h = (uint64_t*)calloc(n_elems_size, sizeof(uint64_t));
+            a_h = (uint64_t*)calloc(n_elems, sizeof(uint64_t));
         if((mem!=BAFS_DIRECT) &&  (mem != UVM_DIRECT)){
              filea.read((char*)a_h, n_elems_size);
              filea.close();

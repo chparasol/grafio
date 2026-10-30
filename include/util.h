@@ -23,7 +23,7 @@
 #define cuda_err_chk(ans) { gpuAssert((ans), __FILE__, __LINE__); }
 
 #ifndef __CUDACC__
-inline void gpuAssert(int code, const char *file, int line, bool abort=false)
+inline void gpuAssert(int code, const char *file, int line, bool abort=true)
 {
     if (code != 0)
     {
@@ -33,7 +33,7 @@ inline void gpuAssert(int code, const char *file, int line, bool abort=false)
 }
 #else
 
-inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=false)
+inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=true)
 {
     if (code != cudaSuccess)
     {
