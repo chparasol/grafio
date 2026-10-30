@@ -2,7 +2,7 @@
 
 set -e #遇到错误立即退出
 
-cd ~/wuxuan/bam-master
+cd ~/wuxuan/grafio
 
 # 第一组：smoke tests
 SPDK_ROOT="$SPDK_ROOT" ./scripts/build_spdk_nvmf_gpu_bounce_smoke.sh
