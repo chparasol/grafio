@@ -8,19 +8,14 @@ BUILD_BAM_DIR="${BUILD_BAM_DIR:-${ROOT_DIR}/build-grafio}"
 
 cd "${ROOT_DIR}"
 
-# GPU Direct diagnostics. The bounce smoke test remains available separately.
-SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
-  ./scripts/build_spdk_nvmf_page_cache_smoke.sh
-SPDK_ROOT="${SPDK_ROOT}" ./scripts/build_spdk_nvmf_gpu_direct_probe.sh
-
-# GPU Direct benchmarks.
-SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
-  ./scripts/build_spdk_nvmf_bfs_bench.sh
-SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
-  ./scripts/build_spdk_nvmf_cache_bench.sh
-SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
-  ./scripts/build_spdk_nvmf_array_bench.sh
-SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
-  ./scripts/build_spdk_nvmf_reduction_bench.sh
-SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
-  ./scripts/build_spdk_nvmf_block_bench.sh
+# Build formal GPU Direct benchmarks only. Smoke/probe scripts remain manual
+# diagnostics and are intentionally not included here.
+export SPDK_ROOT BUILD_BAM_DIR
+for build_script in \
+  build_spdk_nvmf_bfs_bench.sh \
+  build_spdk_nvmf_cache_bench.sh \
+  build_spdk_nvmf_array_bench.sh \
+  build_spdk_nvmf_reduction_bench.sh \
+  build_spdk_nvmf_block_bench.sh; do
+  "${ROOT_DIR}/scripts/${build_script}"
+done

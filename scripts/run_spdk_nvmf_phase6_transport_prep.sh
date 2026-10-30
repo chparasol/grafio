@@ -10,8 +10,7 @@ LBA_COUNT="${LBA_COUNT:-1}"
 WORKERS="${WORKERS:-8}"
 LOCAL_CTRL_PATH="${LOCAL_CTRL_PATH:-/dev/libnvm0}"
 
-PREFLIGHT_SCRIPT="${PREFLIGHT_SCRIPT:-${ROOT_DIR}/scripts/run_spdk_nvmf_phase6_preflight.sh}"
-ENV_PROBE_SCRIPT="${ENV_PROBE_SCRIPT:-${ROOT_DIR}/scripts/run_spdk_nvmf_gpu_direct_env_probe.sh}"
+TEST_REMOTE_SCRIPT="${TEST_REMOTE_SCRIPT:-${ROOT_DIR}/scripts/test_remote.sh}"
 
 if [[ -z "${TRID}" ]]; then
   echo "TRID is not set." >&2
@@ -20,27 +19,13 @@ if [[ -z "${TRID}" ]]; then
   exit 1
 fi
 
-if [[ ! -x "${PREFLIGHT_SCRIPT}" ]]; then
-  echo "Missing script: ${PREFLIGHT_SCRIPT}" >&2
+if [[ ! -x "${TEST_REMOTE_SCRIPT}" ]]; then
+  echo "Missing script: ${TEST_REMOTE_SCRIPT}" >&2
   exit 1
 fi
 
-if [[ ! -x "${ENV_PROBE_SCRIPT}" ]]; then
-  echo "Missing script: ${ENV_PROBE_SCRIPT}" >&2
-  exit 1
-fi
-
-echo "==> Phase 6 software preflight"
-env \
-  TRID="${TRID}" \
-  GPU="${GPU}" \
-  NSID="${NSID}" \
-  LBA="${LBA}" \
-  LBA_COUNT="${LBA_COUNT}" \
-  WORKERS="${WORKERS}" \
-  LOCAL_CTRL_PATH="${LOCAL_CTRL_PATH}" \
-  "${PREFLIGHT_SCRIPT}"
-
-echo
-echo "==> GPU_DIRECT environment probe"
-"${ENV_PROBE_SCRIPT}"
+echo "run_spdk_nvmf_phase6_transport_prep.sh is retained as a compatibility wrapper." >&2
+exec env \
+  TRID="${TRID}" GPU="${GPU}" NSID="${NSID}" LBA="${LBA}" \
+  LBA_COUNT="${LBA_COUNT}" CACHE_WORKERS="${WORKERS}" \
+  LOCAL_CTRL_PATH="${LOCAL_CTRL_PATH}" "${TEST_REMOTE_SCRIPT}"
