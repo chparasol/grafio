@@ -203,7 +203,6 @@ make_remote_service_opts(const Settings& settings,
     constexpr uint32_t default_ring_depth = 1024;
     constexpr uint32_t default_submit_batch = 32;
     constexpr uint32_t default_completion_batch = 32;
-    constexpr uint32_t default_bounce_buffer_count = 128;
 
     opts.name = "nvm_block_bench_remote";
     opts.trid = settings.remoteTrid;
@@ -223,11 +222,10 @@ make_remote_service_opts(const Settings& settings,
         env_u32_or("BAM_REMOTE_SUBMIT_BATCH", default_submit_batch);
     opts.completion_batch =
         env_u32_or("BAM_REMOTE_COMPLETION_BATCH", default_completion_batch);
-    opts.bounce_buffer_count =
-        env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", default_bounce_buffer_count);
-    opts.bounce_copy_timeout_ms = env_u32_or("BAM_REMOTE_BOUNCE_COPY_TIMEOUT_MS", 30000);
+    opts.bounce_buffer_count = 0;
+    opts.bounce_copy_timeout_ms = 0;
     opts.page_size = page_size;
-    opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
+    opts.enable_gpu_direct = true;
 
     return opts;
 }
@@ -1145,7 +1143,7 @@ int main(int argc, char** argv) {
                           << std::endl;
             }
             std::cout << "remote block backend enabled"
-                      << " mode=" << (gpu_direct_enabled ? "gpu_direct" : "bounce")
+                      << " mode=gpu_direct"
                       << " execution_path=" << (remote_async_enabled ? "grafio_async" : "legacy_sync")
                       << " mpsc_request_ring=" << (remote_mpsc_request_ring ? 1 : 0)
                       << " warp_batch_submit=" << (remote_warp_batch_submit ? 1 : 0)
@@ -1156,12 +1154,7 @@ int main(int argc, char** argv) {
                       << " ring_depth=" << remote_opts.ring_depth
                       << " max_outstanding=" << remote_opts.max_outstanding
                       << " submit_batch=" << remote_opts.submit_batch
-                      << " completion_batch=" << remote_opts.completion_batch;
-            if (!gpu_direct_enabled) {
-                std::cout << " bounce_buffers=" << remote_opts.bounce_buffer_count
-                          << " bounce_copy_timeout_ms=" << remote_opts.bounce_copy_timeout_ms;
-            }
-            std::cout
+                      << " completion_batch=" << remote_opts.completion_batch
                       << " subnqn=" << configured_remote_nqn
                       << " nsid=" << ns_info.nsid
                       << " sector_size=" << ns_info.sector_size

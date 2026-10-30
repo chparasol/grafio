@@ -69,35 +69,6 @@
 using error = std::runtime_error;
 using std::string;
 
-static bool env_flag_enabled(const char* name)
-{
-    const char* value = std::getenv(name);
-    if (value == nullptr || *value == '\0') {
-        return false;
-    }
-    return std::strcmp(value, "0") != 0 &&
-           std::strcmp(value, "false") != 0 &&
-           std::strcmp(value, "FALSE") != 0 &&
-           std::strcmp(value, "no") != 0 &&
-           std::strcmp(value, "NO") != 0 &&
-           std::strcmp(value, "off") != 0 &&
-           std::strcmp(value, "OFF") != 0;
-}
-
-static uint32_t env_u32_or(const char* name, uint32_t fallback)
-{
-    const char* value = std::getenv(name);
-    char* end = nullptr;
-    if (value == nullptr || *value == '\0') {
-        return fallback;
-    }
-    const unsigned long parsed = std::strtoul(value, &end, 0);
-    if (end == nullptr || *end != '\0' || parsed > UINT32_MAX) {
-        return fallback;
-    }
-    return static_cast<uint32_t>(parsed);
-}
-
 static cudaError_t advise_gpu_memory(const void* pointer,
                                      size_t bytes,
                                      cudaMemoryAdvise advice,
@@ -130,11 +101,10 @@ make_remote_service_opts(const Settings& settings, uint32_t page_size)
     opts.ring_depth = settings.remoteRingDepth;
     opts.submit_batch = settings.remoteSubmitBatch;
     opts.completion_batch = settings.remoteCompletionBatch;
-    opts.bounce_buffer_count = env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", 128);
-    opts.bounce_copy_timeout_ms =
-        env_u32_or("BAM_REMOTE_BOUNCE_COPY_TIMEOUT_MS", 30000);
+    opts.bounce_buffer_count = 0;
+    opts.bounce_copy_timeout_ms = 0;
     opts.page_size = page_size;
-    opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
+    opts.enable_gpu_direct = true;
     opts.enable_cooperative_gpu_bounce = false;
     return opts;
 }
@@ -2034,14 +2004,8 @@ int main(int argc, char *argv[]) {
                 remote_service->attach_page_cache(h_pc);
                 sync_range_cache_view(h_range, h_array);
                 remote_service->start();
-                if (type == FRONTIER_WINDOW_PC &&
-                    !remote_service->gpu_direct_enabled()) {
-                    throw error("sync/async frontier window BFS requires BAM_REMOTE_GPU_DIRECT=1");
-                }
                 const auto& ns_info = remote_service->namespace_info();
-                std::cout << "backend=remote mode="
-                          << (remote_service->gpu_direct_enabled() ?
-                              "gpu_direct" : "bounce")
+                std::cout << "backend=remote mode=gpu_direct"
                           << " workers=" << remote_opts.worker_count
                           << " remote_queue_depth="
                           << remote_opts.remote_queue_depth

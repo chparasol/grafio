@@ -10,7 +10,6 @@ LBA_COUNT="${LBA_COUNT:-1}"
 LOCAL_CTRL_PATH="${LOCAL_CTRL_PATH:-/dev/libnvm0}"
 WORKERS="${WORKERS:-8}"
 
-GPU_BOUNCE_BINARY="${GPU_BOUNCE_BINARY:-${ROOT_DIR}/build/bin/spdk-nvmf-gpu-bounce-smoke}"
 PAGE_CACHE_BINARY="${PAGE_CACHE_BINARY:-${ROOT_DIR}/build/bin/spdk-nvmf-page-cache-smoke}"
 CACHE_BENCH_BINARY="${CACHE_BENCH_BINARY:-${ROOT_DIR}/build/bin/spdk-nvmf-cache-bench}"
 
@@ -37,21 +36,13 @@ if [[ -z "${TRID}" ]]; then
   exit 1
 fi
 
-require_binary "${GPU_BOUNCE_BINARY}"
 require_binary "${PAGE_CACHE_BINARY}"
 require_binary "${CACHE_BENCH_BINARY}"
 
 run_step \
-  "GPU bounce smoke" \
-  "${GPU_BOUNCE_BINARY}" \
-  -r "${TRID}" \
-  -n "${NSID}" \
-  -l "${LBA}" \
-  -c "${LBA_COUNT}" \
-  -u "${GPU}"
-
-run_step \
-  "Page-cache smoke" \
+  "Page-cache GPU Direct smoke" \
+  env \
+  BAM_PAGE_CACHE_SMOKE_GPU_DIRECT=1 \
   "${PAGE_CACHE_BINARY}" \
   -r "${TRID}" \
   -n "${NSID}" \
@@ -64,6 +55,7 @@ run_step \
   env \
   TRID="${TRID}" \
   GPU="${GPU}" \
+  BAM_REMOTE_GPU_DIRECT=1 \
   WORKERS="${WORKERS}" \
   BINARY="${CACHE_BENCH_BINARY}" \
   "${ROOT_DIR}/scripts/run_spdk_nvmf_cache_bench_multiqueue.sh"

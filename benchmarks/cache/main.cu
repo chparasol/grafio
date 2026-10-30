@@ -60,28 +60,6 @@ env_flag_enabled(const char* name)
            std::strcmp(value, "OFF") != 0;
 }
 
-static uint32_t
-env_u32_or(const char* name, uint32_t fallback)
-{
-    const char* value = std::getenv(name);
-    char* end = nullptr;
-    unsigned long parsed;
-
-    if (value == nullptr || *value == '\0') {
-        return fallback;
-    }
-
-    parsed = std::strtoul(value, &end, 0);
-    if (end == nullptr || *end != '\0' || parsed > UINT32_MAX) {
-        return fallback;
-    }
-
-    return static_cast<uint32_t>(parsed);
-}
-
-
-
-
 //uint32_t n_ctrls = 1;
 const char* const ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/libnvm4", "/dev/libnvm9", "/dev/libnvm2", "/dev/libnvm3", "/dev/libnvm5", "/dev/libnvm6", "/dev/libnvm7", "/dev/libnvm8"};
 
@@ -107,12 +85,11 @@ make_remote_service_opts(const Settings& settings,
     opts.ring_depth = settings.remoteRingDepth;
     opts.submit_batch = settings.remoteSubmitBatch;
     opts.completion_batch = settings.remoteCompletionBatch;
-    opts.bounce_buffer_count = env_u32_or("BAM_REMOTE_BOUNCE_BUFFERS", 128);
-    opts.bounce_copy_timeout_ms =
-        env_u32_or("BAM_REMOTE_BOUNCE_COPY_TIMEOUT_MS", 30000);
+    opts.bounce_buffer_count = 0;
+    opts.bounce_copy_timeout_ms = 0;
     opts.page_size = page_size;
-    opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
-    opts.enable_cooperative_gpu_bounce = !opts.enable_gpu_direct;
+    opts.enable_gpu_direct = true;
+    opts.enable_cooperative_gpu_bounce = false;
 
     return opts;
 }
@@ -129,7 +106,7 @@ sync_range_cache_view(range_t<uint64_t>* range, array_t<uint64_t>* array)
 #endif
 
 
-template<typename T, bool CooperativeBounce>
+template<typename T>
 /*
  * Ada supports fewer than 32 resident CTAs per SM.  Asking ptxas for 32 made
  * the sm_89 backend ignore the occupancy constraint and allocate 128
@@ -137,15 +114,9 @@ template<typename T, bool CooperativeBounce>
  * CTAs is valid on L40S and keeps this kernel at 64 registers/thread.
  */
 __global__ __launch_bounds__(64,16)
-void random_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigned long long* sum, uint64_t type, uint32_t access_type, const uint64_t* assignment, uint64_t n_warps, size_t page_size, uint64_t stride, page_cache_d_t* pc) {
+void random_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigned long long* sum, uint64_t type, uint32_t access_type, const uint64_t* assignment, uint64_t n_warps, size_t page_size, uint64_t stride) {
 
-    if (CooperativeBounce && blockIdx.x == 0) {
-        page_cache_remote_bounce_copy_service(pc, gridDim.x - 1);
-        return;
-    }
-
-    const uint64_t worker_block = blockIdx.x - (CooperativeBounce ? 1u : 0u);
-    const uint64_t tid = worker_block * blockDim.x + threadIdx.x;
+    const uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     const uint64_t lane = tid % 32;
     const uint64_t old_warp_id = tid / 32;
     const uint64_t n_elems_per_page = page_size / sizeof(T);
@@ -193,27 +164,13 @@ void random_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigned lo
         atomicAdd(sum, static_cast<unsigned long long>(v));
     }
 
-    if (CooperativeBounce) {
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __threadfence();
-            atomicAdd(pc->remote_bounce_worker_blocks_done, 1u);
-        }
-    }
-
 }
 
-template<typename T, bool CooperativeBounce>
+template<typename T>
 __global__ __launch_bounds__(64,16)
-void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigned long long* sum, uint64_t type, uint32_t access_type, uint64_t n_warps, uint64_t n_data_pages, size_t page_size, page_cache_d_t* pc) {
+void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigned long long* sum, uint64_t type, uint32_t access_type, uint64_t n_warps, uint64_t n_data_pages, size_t page_size) {
 
-    if (CooperativeBounce && blockIdx.x == 0) {
-        page_cache_remote_bounce_copy_service(pc, gridDim.x - 1);
-        return;
-    }
-
-    const uint64_t worker_block = blockIdx.x - (CooperativeBounce ? 1u : 0u);
-    const uint64_t tid = worker_block * blockDim.x + threadIdx.x;
+    const uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     const uint64_t lane = tid % 32;
     const uint64_t warp_id = tid / 32;
     const uint64_t n_elems_per_page = page_size / sizeof(T);
@@ -252,14 +209,6 @@ void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigne
 
         }
         atomicAdd(sum, static_cast<unsigned long long>(v));
-    }
-
-    if (CooperativeBounce) {
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __threadfence();
-            atomicAdd(pc->remote_bounce_worker_blocks_done, 1u);
-        }
     }
 
 }
@@ -628,7 +577,6 @@ int main(int argc, char** argv) {
                   << "  CUDA Warps: " << n_warps << std::endl
                   << "  Async Page-Cache Window: "
                   << settings.asyncPageCacheWindow << std::endl;
-        bool cooperative_bounce = false;
 #ifdef BAM_ENABLE_NVMF_REMOTE
         std::vector<uint64_t> worker_submitted_before;
         std::vector<uint64_t> worker_completed_before;
@@ -647,21 +595,15 @@ int main(int argc, char** argv) {
 #ifdef BAM_ENABLE_NVMF_REMOTE
         if (remote_service) {
             const auto& ns_info = remote_service->namespace_info();
-            cooperative_bounce = page_cache->cooperative_bounce_enabled();
             sync_range_cache_view(range.get(), array.get());
             remote_service->start();
-
-            if (settings.asyncPageCacheWindow != 0 &&
-                !remote_service->gpu_direct_enabled()) {
-                throw error("asynchronous page-cache mode currently requires BAM_REMOTE_GPU_DIRECT=1");
-            }
 
             std::cout << "backend=remote" << std::endl
                       << "local_controllers=0" << std::endl
                       << "remote_trid=" << settings.remoteTrid << std::endl
                       << "remote_nsid=" << ns_info.nsid << std::endl;
             std::cout << "remote page-cache backend enabled"
-                      << " mode=" << (remote_service->gpu_direct_enabled() ? "gpu_direct" : "bounce")
+                      << " mode=gpu_direct"
                       << " workers=" << remote_opts.worker_count
                       << " remote_queue_depth=" << remote_opts.remote_queue_depth
                       << " remote_queue_requests=" << remote_opts.remote_queue_requests
@@ -755,7 +697,6 @@ int main(int argc, char** argv) {
         }
 #endif
 
-        page_cache->prepare_cooperative_bounce_kernel(workload_stream);
         Event before(workload_stream);
                 
         if (settings.asyncPageCacheWindow != 0) {
@@ -773,18 +714,10 @@ int main(int argc, char** argv) {
                 settings.asyncPageCacheWindow,
                 d_async_stats);
         } else if (settings.random) {
-            if (cooperative_bounce) {
-                random_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, page_cache->d_pc_ptr);
-            } else {
-                random_access_warp<TYPE, false><<<g_size, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride, page_cache->d_pc_ptr);
-            }
+            random_access_warp<TYPE><<<g_size, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, d_assignment, n_warps, page_size, settings.stride);
         }
         else {
-            if (cooperative_bounce) {
-                sequential_access_warp<TYPE, true><<<g_size + 1, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size, page_cache->d_pc_ptr);
-            } else {
-                sequential_access_warp<TYPE, false><<<g_size, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size, page_cache->d_pc_ptr);
-            }
+            sequential_access_warp<TYPE><<<g_size, b_size, 0, workload_stream>>>(array->d_array_ptr, logical_page_read_ops, d_req_count, type, settings.accessType, n_warps, n_data_pages, page_size);
         }
         if (settings.accessType == 1) {
                 page_cache->flush_cache(workload_stream);

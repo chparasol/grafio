@@ -70,7 +70,7 @@ run_step \
   "${CACHE_REGRESSION_SCRIPT}"
 
 run_step \
-  "Reduction bounce vs GPU_DIRECT" \
+  "Reduction GPU Direct" \
   env \
   TRID="${TRID}" \
   WORKERS="${REDUCTION_WORKERS}" \
@@ -78,7 +78,7 @@ run_step \
   "${REDUCTION_COMPARE_SCRIPT}"
 
 run_step \
-  "Array bounce vs GPU_DIRECT" \
+  "Array GPU Direct" \
   env \
   TRID="${TRID}" \
   WORKERS="${ARRAY_WORKERS}" \

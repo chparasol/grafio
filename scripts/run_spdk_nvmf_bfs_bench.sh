@@ -118,7 +118,7 @@ run_one() {
         --spdk_single_seg "${SPDK_SINGLE_SEG:-false}"
       ;;
     blocking)
-      BAM_REMOTE_GPU_DIRECT="${BAM_REMOTE_GPU_DIRECT:-1}" \
+      BAM_REMOTE_GPU_DIRECT=1 \
         "${BINARY}" "${common[@]}" --loffset "${offset}" --memalloc 6 \
         --impl_type 14 --execution_mode 0 --async_page_cache_window 0 \
         --remote_trid "${TRID}" --remote_nsid "${REMOTE_NSID:-1}" \

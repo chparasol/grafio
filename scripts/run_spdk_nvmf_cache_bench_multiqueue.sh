@@ -22,7 +22,7 @@ if [[ ! -x "${BINARY}" ]]; then
   exit 1
 fi
 
-"${BINARY}" \
+BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" \
   -g "${GPU}" \
   -k 1 \
   --scan_bytes 4194304 \

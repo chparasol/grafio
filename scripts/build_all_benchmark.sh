@@ -1,21 +1,25 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-set -e #遇到错误立即退出
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SPDK_ROOT="${SPDK_ROOT:?SPDK_ROOT is required}"
+BUILD_BAM_DIR="${BUILD_BAM_DIR:-${ROOT_DIR}/build-grafio}"
 
-cd ~/wuxuan/grafio
+cd "${ROOT_DIR}"
 
-# 第一组：smoke tests
-SPDK_ROOT="$SPDK_ROOT" ./scripts/build_spdk_nvmf_gpu_bounce_smoke.sh
-SPDK_ROOT="$SPDK_ROOT" BUILD_BAM_DIR="$BUILD_BAM_DIR"
-./scripts/build_spdk_nvmf_page_cache_smoke.sh
-SPDK_ROOT="$SPDK_ROOT" ./scripts/build_spdk_nvmf_gpu_direct_probe.sh
+# GPU Direct diagnostics. The bounce smoke test remains available separately.
+SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
+  ./scripts/build_spdk_nvmf_page_cache_smoke.sh
+SPDK_ROOT="${SPDK_ROOT}" ./scripts/build_spdk_nvmf_gpu_direct_probe.sh
 
-# 第二组：benchmark
-SPDK_ROOT="$SPDK_ROOT" BUILD_BAM_DIR="$BUILD_BAM_DIR"
-./scripts/build_spdk_nvmf_cache_bench.sh
-SPDK_ROOT="$SPDK_ROOT" BUILD_BAM_DIR="$BUILD_BAM_DIR"
-./scripts/build_spdk_nvmf_array_bench.sh
-SPDK_ROOT="$SPDK_ROOT" BUILD_BAM_DIR="$BUILD_BAM_DIR"
-./scripts/build_spdk_nvmf_reduction_bench.sh
-SPDK_ROOT="$SPDK_ROOT" BUILD_BAM_DIR="$BUILD_BAM_DIR"
-./scripts/build_spdk_nvmf_block_bench.sh
+# GPU Direct benchmarks.
+SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
+  ./scripts/build_spdk_nvmf_bfs_bench.sh
+SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
+  ./scripts/build_spdk_nvmf_cache_bench.sh
+SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
+  ./scripts/build_spdk_nvmf_array_bench.sh
+SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
+  ./scripts/build_spdk_nvmf_reduction_bench.sh
+SPDK_ROOT="${SPDK_ROOT}" BUILD_BAM_DIR="${BUILD_BAM_DIR}" \
+  ./scripts/build_spdk_nvmf_block_bench.sh

@@ -5,7 +5,7 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${BINARY:-${ROOT_DIR}/build/bin/spdk-nvmf-array-bench}"
 TRID="${TRID:-}"
 GPU="${GPU:-0}"
-MODE="${MODE:-gpu_direct}"
+MODE="gpu_direct"
 PATTERN="${PATTERN:-sequential}"
 DATASET_BYTES="${DATASET_BYTES:-536870912}"
 RANDOM_PROBE_COUNT="${RANDOM_PROBE_COUNT:-131072}"
@@ -21,12 +21,6 @@ RUN_TAG="${RUN_TAG:-$(date -u +%Y%m%dT%H%M%S_%N)}"
 LOG_DIR="${LOG_DIR:-${ROOT_DIR}/results/array_bench}"
 ELEMENT_SIZE=8
 BLOCK_SIZE=64
-
-case "${MODE}" in
-    gpu_direct) GPU_DIRECT=1 ;;
-    bounce) GPU_DIRECT=0 ;;
-    *) echo "ERROR: MODE must be gpu_direct or bounce" >&2; exit 1 ;;
-esac
 
 case "${PATTERN}" in
     sequential|random) ACCESS_PATTERN="${PATTERN}" ;;
@@ -139,7 +133,7 @@ for page_kib in ${PAGE_SIZE_KIB_LIST}; do
             echo "================================================================"
         } | tee -a "${LOG_FILE}"
 
-        BAM_REMOTE_GPU_DIRECT="${GPU_DIRECT}" \
+        BAM_REMOTE_GPU_DIRECT=1 \
         "${BINARY}" \
             --gpu="${GPU}" \
             --n_ctrls=1 \
@@ -157,7 +151,6 @@ for page_kib in ${PAGE_SIZE_KIB_LIST}; do
             --max_outstanding="${OUTSTANDING_PER_WORKER}" \
             --submit_batch="${OUTSTANDING_PER_WORKER}" \
             --completion_batch="${OUTSTANDING_PER_WORKER}" \
-            --bounce_buffers="${OUTSTANDING_PER_WORKER}" \
             --remote_trid="${TRID}" \
             --remote_nsid=1 \
             --remote_workers="${WORKERS}" 2>&1 | tee -a "${LOG_FILE}"

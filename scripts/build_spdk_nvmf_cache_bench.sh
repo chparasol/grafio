@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SPDK_ROOT="${SPDK_ROOT:-}"
-BUILD_BAM_DIR="${BUILD_BAM_DIR:-${ROOT_DIR}/build-bam}"
+BUILD_BAM_DIR="${BUILD_BAM_DIR:-${ROOT_DIR}/build-grafio}"
 NVCC="${NVCC:-nvcc}"
 CXX="${CXX:-c++}"
 OUTPUT="${ROOT_DIR}/build/bin/spdk-nvmf-cache-bench"
@@ -20,7 +20,8 @@ fi
 if [[ ! -d "${BUILD_BAM_DIR}/lib" ]]; then
   echo "Missing ${BUILD_BAM_DIR}/lib."
   echo "Build libnvm first, for example:"
-  echo "  mkdir -p build-bam && cd build-bam"
+  echo "  cmake -S . -B build-grafio"
+  echo "  cmake --build build-grafio --target libnvm -j"
   echo "  cmake -Dnvidia_archs=89 .."
   echo "  make libnvm -j"
   exit 1

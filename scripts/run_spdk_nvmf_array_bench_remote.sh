@@ -19,7 +19,6 @@ RING_DEPTH="${RING_DEPTH:-128}"
 MAX_OUTSTANDING="${MAX_OUTSTANDING:-64}"
 SUBMIT_BATCH="${SUBMIT_BATCH:-64}"
 COMPLETION_BATCH="${COMPLETION_BATCH:-64}"
-BOUNCE_BUFFERS="${BOUNCE_BUFFERS:-64}"
 
 if [[ -z "${TRID}" ]]; then
   echo "TRID is not set."
@@ -33,7 +32,7 @@ if [[ ! -x "${BINARY}" ]]; then
   exit 1
 fi
 
-"${BINARY}" \
+BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" \
   -g "${GPU}" \
   -k 1 \
   --dataset_bytes "${DATASET_BYTES}" \
@@ -50,7 +49,6 @@ fi
   --max_outstanding "${MAX_OUTSTANDING}" \
   --submit_batch "${SUBMIT_BATCH}" \
   --completion_batch "${COMPLETION_BATCH}" \
-  --bounce_buffers "${BOUNCE_BUFFERS}" \
   -R "${TRID}" \
   -N 1 \
   -W "${WORKERS}"

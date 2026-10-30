@@ -31,11 +31,11 @@ struct PageCacheRemoteServiceOpts {
     uint32_t max_outstanding = 16;
     uint32_t submit_batch = 16;
     uint32_t completion_batch = 16;
-    uint32_t bounce_buffer_count = 4;
-    uint32_t bounce_copy_timeout_ms = 30000;
+    uint32_t bounce_buffer_count = 0;
+    uint32_t bounce_copy_timeout_ms = 0;
     uint32_t page_size = 4096;
     uint32_t page_cache_buffer_id = 100;
-    bool enable_gpu_direct = false;
+    bool enable_gpu_direct = true;
     /* Cache-only protocol: the requesting GPU thread copies mapped bounce data. */
     bool enable_cooperative_gpu_bounce = false;
 };

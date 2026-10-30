@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SPDK_ROOT="${SPDK_ROOT:-}"
-BUILD_BAM_DIR="${BUILD_BAM_DIR:-${ROOT_DIR}/build-bam}"
+BUILD_BAM_DIR="${BUILD_BAM_DIR:-${ROOT_DIR}/build-grafio}"
 NVCC="${NVCC:-nvcc}"
 CXX="${CXX:-c++}"
 GPU_ARCH="${GPU_ARCH:-89}"

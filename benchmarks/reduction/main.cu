@@ -113,7 +113,6 @@ make_remote_service_opts(const Settings& settings,
     const uint32_t queue_depth = static_cast<uint32_t>(settings.queueDepth);
     const uint32_t scaled_ring_depth = std::max<uint32_t>(queue_depth * 16, 1024);
     const uint32_t scaled_completion_batch = std::max<uint32_t>(queue_depth * 4, 256);
-    const uint32_t scaled_bounce_buffer_count = std::max<uint32_t>(queue_depth * 2, 128);
     const uint32_t scaled_outstanding = std::max<uint32_t>(queue_depth * 2, 128);
 
     opts.name = "nvm_reduction_bench_remote";
@@ -128,9 +127,10 @@ make_remote_service_opts(const Settings& settings,
     opts.ring_depth = scaled_ring_depth;
     opts.submit_batch = queue_depth;
     opts.completion_batch = scaled_completion_batch;
-    opts.bounce_buffer_count = scaled_bounce_buffer_count;
+    opts.bounce_buffer_count = 0;
+    opts.bounce_copy_timeout_ms = 0;
     opts.page_size = page_size;
-    opts.enable_gpu_direct = env_flag_enabled("BAM_REMOTE_GPU_DIRECT");
+    opts.enable_gpu_direct = true;
 
     return opts;
 }
@@ -572,7 +572,7 @@ int main(int argc, char *argv[]) {
 
             const auto& ns_info = remote_service->namespace_info();
             std::cout << "remote reduction backend enabled"
-                      << " mode=" << (remote_service->gpu_direct_enabled() ? "gpu_direct" : "bounce")
+                      << " mode=gpu_direct"
                       << " workers=" << remote_opts.worker_count
                       << " nsid=" << ns_info.nsid
                       << " sector_size=" << ns_info.sector_size

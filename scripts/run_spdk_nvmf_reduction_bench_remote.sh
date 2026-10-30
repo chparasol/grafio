@@ -28,7 +28,7 @@ if [[ ! -x "${BINARY}" ]]; then
   exit 1
 fi
 
-"${BINARY}" \
+BAM_REMOTE_GPU_DIRECT=1 "${BINARY}" \
   -a "${INPUT_A}" \
   -g "${GPU}" \
   -k 1 \

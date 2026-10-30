@@ -495,6 +495,9 @@ void PageCacheRemoteService::initialize(const PageCacheRemoteServiceOpts& opts)
     if (opts.page_size == 0) {
         throw error("PageCacheRemoteService::initialize: page_size must be non-zero");
     }
+    if (!opts.enable_gpu_direct) {
+        throw error("PageCacheRemoteService::initialize: remote mode requires GPU Direct");
+    }
     if (opts.enable_gpu_direct && opts.enable_cooperative_gpu_bounce) {
         throw error("PageCacheRemoteService::initialize: cooperative bounce and GPU Direct are exclusive");
     }

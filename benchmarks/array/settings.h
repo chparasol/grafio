@@ -56,7 +56,6 @@ struct Settings
     size_t maxOutstanding;
     size_t submitBatch;
     size_t completionBatch;
-    size_t bounceBuffers;
     size_t pageSize;
     uint64_t numElems;
     bool random;
@@ -419,7 +418,6 @@ void Settings::parseArguments(int argc, char** argv)
         {'m', OptionPtr(new Range(maxOutstanding, 1, UINT32_MAX, "max_outstanding", "maximum outstanding requests per worker", "16"))},
         {'j', OptionPtr(new Range(submitBatch, 1, UINT32_MAX, "submit_batch", "maximum submissions processed per worker poll", "16"))},
         {'v', OptionPtr(new Range(completionBatch, 1, UINT32_MAX, "completion_batch", "maximum completions processed per worker poll", "16"))},
-        {'B', OptionPtr(new Range(bounceBuffers, 1, UINT32_MAX, "bounce_buffers", "bounce buffers available per worker", "16"))},
         {'e', OptionPtr(new Range(numElems, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "num_elems", "deprecated: uint64 element count; use dataset_bytes", ""))},
         {'r', OptionPtr(new Option<bool>(random, "bool", "random", "deprecated: true=random, false=sequential; use access_pattern", ""))},
         {'R', OptionPtr(new Option<const char*>(remoteTrid, "trid", "remote_trid", "NVMe-oF transport id string"))},
@@ -617,7 +615,6 @@ Settings::Settings()
     maxOutstanding = 16;
     submitBatch = 16;
     completionBatch = 16;
-    bounceBuffers = 16;
     pageSize = 4096;
     numElems = 0;
     random = true;
