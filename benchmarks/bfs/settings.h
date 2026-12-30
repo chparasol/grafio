@@ -55,7 +55,7 @@ struct Settings
     size_t pageSize;
     uint64_t numElems;
     size_t repeat;
-    size_t src;
+    size_t source_vertex;
     uint64_t maxPageCacheSize;
     uint64_t ssdtype;
     const char*     remoteTrid;
@@ -414,7 +414,7 @@ void Settings::parseArguments(int argc, char** argv)
         {'v', OptionPtr(new Range(type, 0, 30, "impl_type", "1=COALESCE, 7=FRONTIER_COALESCE, 14=legacy FRONTIER_COALESCE_PTR_PC, 28=FRONTIER_WINDOW_PC", "1"))},
         {'m', OptionPtr(new Range(memalloc, 0, 6, "memalloc", "GPUMEM = 0, UVM_READONLY = 1, UVM_DIRECT = 2, BAFS_DIRECT = 6", "2"))},
         {'r', OptionPtr(new Range(repeat, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "repeat", "number of random source iteration to run", "32"))},
-        {'s', OptionPtr(new Range(src, 0, (uint64_t)std::numeric_limits<uint64_t>::max, "src", "start node of the graph", "0"))},
+        {'s', OptionPtr(new Range(source_vertex, 0, (uint64_t)std::numeric_limits<uint64_t>::max, "src", "start node of the graph", "0"))},
         
         {'t', OptionPtr(new Range(numThreads, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "threads", "number of CUDA threads", "1024"))},
         {'b', OptionPtr(new Range(blkSize, 1, (uint64_t)std::numeric_limits<uint64_t>::max, "blk_size", "CUDA thread block size", "64"))},
@@ -545,7 +545,7 @@ Settings::Settings()
     pageSize = 4096;
     numElems = 2147483648;
     repeat = 32;
-    src = 0;
+    source_vertex = 0;
     stride = 1;
     coarse = 1;
     tsize = 0; 

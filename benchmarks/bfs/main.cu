@@ -125,7 +125,7 @@ const char* const intel_ctrls_paths[] = {"/dev/libnvm0", "/dev/libnvm1", "/dev/l
 //const char* const ctrls_paths[] = {"/dev/libnvm0"};
 #define UINT64MAX 0xFFFFFFFFFFFFFFFF
 
-#define MYINFINITY 0xFFFFFFFF
+#define UNVISITED 0xFFFFFFFF
 
 #define WARP_SHIFT 5
 #define WARP_SIZE 32
@@ -208,12 +208,12 @@ static bool is_frontier_impl(impl_type type)
 }
 
 static std::vector<uint32_t>
-cpu_bfs_labels(const std::vector<uint64_t>& offsets,
+cpu_bfs(const std::vector<uint64_t>& offsets,
                const std::vector<uint64_t>& edges,
                uint32_t source)
 {
     const size_t vertex_count = offsets.size() - 1;
-    std::vector<uint32_t> labels(vertex_count, MYINFINITY);
+    std::vector<uint32_t> labels(vertex_count, UNVISITED);
     std::queue<uint32_t> frontier;
     labels[source] = 0;
     frontier.push(source);
@@ -226,7 +226,7 @@ cpu_bfs_labels(const std::vector<uint64_t>& offsets,
                 throw error("graph contains an out-of-range edge");
             }
             const uint32_t neighbor = static_cast<uint32_t>(edges[edge]);
-            if (labels[neighbor] == MYINFINITY) {
+            if (labels[neighbor] == UNVISITED) {
                 labels[neighbor] = labels[vertex] + 1;
                 frontier.push(neighbor);
             }
@@ -241,11 +241,11 @@ cpu_bfs_labels(const std::vector<uint64_t>& offsets,
 //TODO: winnerList is initialized to UINT64MAX
 // launch params - number of vertices and each thread does a scatter operation. 
 __global__ __launch_bounds__(128,16)
-void kernel_first_vertex_step1(uint64_t vertex_count, uint64_t *vertexList, uint64_t num_elems_in_cl, unsigned long long int *winnerList){
+void kernel_first_vertex_step1(uint64_t vertex_count, uint64_t *vertex_offsets, uint64_t num_elems_in_cl, unsigned long long int *winnerList){
    const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x; 
 
    if(tid < vertex_count){
-       unsigned long long int clid = (unsigned long long int) vertexList[tid]/(unsigned long long int)num_elems_in_cl;
+       unsigned long long int clid = (unsigned long long int) vertex_offsets[tid]/(unsigned long long int)num_elems_in_cl;
        atomicMin(&(winnerList[clid]), tid);
    }
 }
@@ -255,7 +255,7 @@ void kernel_first_vertex_step1(uint64_t vertex_count, uint64_t *vertexList, uint
 //TODO: Templatize the kernel for clstart and clend.
 //TODO: launch param: number of CL lines in the data. 
 __global__ __launch_bounds__(128,16)
-void kernel_first_vertex_step2(uint64_t n_cachelines, uint64_t *vertexList, unsigned long long int *winnerList, uint64_t num_elems_in_cl, uint64_t *firstVertexList){
+void kernel_first_vertex_step2(uint64_t n_cachelines, uint64_t *vertex_offsets, unsigned long long int *winnerList, uint64_t num_elems_in_cl, uint64_t *firstVertexList){
 
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x; 
     
@@ -267,7 +267,7 @@ void kernel_first_vertex_step2(uint64_t n_cachelines, uint64_t *vertexList, unsi
         uint64_t wid = winnerList[tid]; 
         if(wid!=UINT64MAX){
 
-            uint64_t winVertval = vertexList[wid];
+            uint64_t winVertval = vertex_offsets[wid];
 
             uint64_t fringes = winVertval % num_elems_in_cl;
             if((fringes == 0)){
@@ -292,7 +292,7 @@ void kernel_first_vertex_step2(uint64_t n_cachelines, uint64_t *vertexList, unsi
                 }
             } else {
                 wid                  = wid - 1; 
-                uint64_t currVertval = vertexList[wid]; 
+                uint64_t currVertval = vertex_offsets[wid];
                 uint64_t nsize       = winVertval - currVertval - fringes; 
 
                 uint64_t backtrackItr = (nsize + num_elems_in_cl)/num_elems_in_cl; 
@@ -333,29 +333,29 @@ void kernel_verify(uint64_t count, unsigned long long int *list, uint64_t condva
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_frontier_baseline(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
-                                const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+void kernel_frontier_baseline(unsigned int *labels, const unsigned int level, const uint64_t vertex_count,
+                                const uint64_t *vertex_offsets, const EdgeT *edges, const uint64_t frontier_size, unsigned long long int *next_frontier_size,
+                                const uint32_t *current_frontier, uint32_t *next_frontier) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     //const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint32_t laneIdx = tid &  ((1 << WARP_SHIFT) - 1);
 
-    if (tid < curr_frontier_size) {
-        const uint32_t nid = curr_frontier[tid];
-        const uint64_t start = vertexList[nid];
-        const uint64_t end = vertexList[nid+1];
+    if (tid < frontier_size) {
+        const uint32_t vertex = current_frontier[tid];
+        const uint64_t start = vertex_offsets[vertex];
+        const uint64_t end = vertex_offsets[vertex+1];
 
         for (uint64_t i = start; i < end; i++) {
-            const EdgeT next = edgeList[i];
+            const EdgeT neighbor = edges[i];
 
-            if(label[next] == MYINFINITY) {
+            if(labels[neighbor] == UNVISITED) {
                 //unsigned int prev = atomicExch(label+next, level+1);
-                //if (prev == MYINFINITY) {
+                //if (prev == UNVISITED) {
                     //performance code
-                    // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)MYINFINITY,(unsigned int)(level+1));
-                    // if(pre_val == MYINFINITY){
-                    //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertexList[next+1] - vertexList[next]));
+                    // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)UNVISITED,(unsigned int)(level+1));
+                    // if(pre_val == UNVISITED){
+                    //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertex_offsets[next+1] - vertex_offsets[next]));
                     // }
                     // *changed = true;
 
@@ -367,13 +367,13 @@ void kernel_frontier_baseline(unsigned int *label, const unsigned int level, con
                     //     pos = atomicAdd(changed, (unsigned long long int)__popc(mask));
 
                     // }
-                    label[next] = level + 1;
-                    uint64_t mypos = atomicAdd(changed, 1);
+                    labels[neighbor] = level + 1;
+                    uint64_t mypos = atomicAdd(next_frontier_size, 1);
                     //pos = __shfl_sync(mask, pos, leader);
 
                     //unsigned long long int mypos = (pos) + __popc(mask & ((1 << laneIdx) - 1));
 
-                    next_frontier[mypos] = next;
+                    next_frontier[mypos] = neighbor;
 
                 //}
 
@@ -385,28 +385,28 @@ void kernel_frontier_baseline(unsigned int *label, const unsigned int level, con
 }
 
 __global__ __launch_bounds__(128,16)
-void kernel_frontier_coalesce(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
-                                const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+void kernel_frontier_coalesce(unsigned int *labels, const unsigned int level, const uint64_t vertex_count,
+                                const uint64_t *vertex_offsets, const EdgeT *edges, const uint64_t frontier_size, unsigned long long int *next_frontier_size,
+                                const uint32_t *current_frontier, uint32_t *next_frontier) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
-    if (warpIdx < curr_frontier_size) {
-        const uint32_t nid = curr_frontier[warpIdx];
-        const uint64_t start = vertexList[nid];
+    if (warpIdx < frontier_size) {
+        const uint32_t vertex = current_frontier[warpIdx];
+        const uint64_t start = vertex_offsets[vertex];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[nid+1];
+        const uint64_t end = vertex_offsets[vertex+1];
 
 
         for (uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
-                const EdgeT next = edgeList[i];
+                const EdgeT neighbor = edges[i];
 
-                if(label[next] == MYINFINITY) {
-                    uint32_t prev = atomicExch(label+next, level+1);
-                    if (prev == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
+                    uint32_t prev = atomicExch(labels+neighbor, level+1);
+                    if (prev == UNVISITED) {
 
 
                         //label[next] = level + 1;
@@ -414,12 +414,12 @@ void kernel_frontier_coalesce(unsigned int *label, const unsigned int level, con
                         uint32_t leader = __ffs(mask) - 1;
                         unsigned long long pos;
                         if (laneIdx == leader)
-                            pos = atomicAdd(changed, __popc(mask));
+                            pos = atomicAdd(next_frontier_size, __popc(mask));
                         pos = __shfl_sync(mask, pos, leader);
                         uint64_t mypos = pos + __popc(mask & ((1 << laneIdx) - 1));
 
                         //uint64_t mypos = atomicAdd(changed, 1);
-                        next_frontier[mypos] = next;
+                        next_frontier[mypos] = neighbor;
                     }
 
                 }
@@ -431,29 +431,29 @@ void kernel_frontier_coalesce(unsigned int *label, const unsigned int level, con
 }
 
 __global__ __launch_bounds__(128,16)
-void kernel_frontier_baseline_pc(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
-                                const uint64_t *vertexList, array_d_t<uint64_t>* da, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+void kernel_frontier_baseline_pc(unsigned int *labels, const unsigned int level, const uint64_t vertex_count,
+                                const uint64_t *vertex_offsets, array_d_t<uint64_t>* da, const uint64_t frontier_size, unsigned long long int *next_frontier_size,
+                                const uint32_t *current_frontier, uint32_t *next_frontier) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     //const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint32_t laneIdx = tid &  ((1 << WARP_SHIFT) - 1);
 
-    if (tid < curr_frontier_size) {
-        const uint32_t nid = curr_frontier[tid];
-        const uint64_t start = vertexList[nid];
-        const uint64_t end = vertexList[nid+1];
+    if (tid < frontier_size) {
+        const uint32_t vertex = current_frontier[tid];
+        const uint64_t start = vertex_offsets[vertex];
+        const uint64_t end = vertex_offsets[vertex+1];
 
         for (uint64_t i = start; i < end; i++) {
-            const EdgeT next = da->seq_read(i);
+            const EdgeT neighbor = da->seq_read(i);
 
-            if(label[next] == MYINFINITY) {
-                unsigned int prev = atomicExch(label+next, level+1);
-                if (prev == MYINFINITY) {
+            if(labels[neighbor] == UNVISITED) {
+                unsigned int prev = atomicExch(labels+neighbor, level+1);
+                if (prev == UNVISITED) {
                     //performance code
-                    // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)MYINFINITY,(unsigned int)(level+1));
-                    // if(pre_val == MYINFINITY){
-                    //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertexList[next+1] - vertexList[next]));
+                    // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)UNVISITED,(unsigned int)(level+1));
+                    // if(pre_val == UNVISITED){
+                    //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertex_offsets[next+1] - vertex_offsets[next]));
                     // }
                     // *changed = true;
 
@@ -462,16 +462,16 @@ void kernel_frontier_baseline_pc(unsigned int *label, const unsigned int level, 
                     int leader = __ffs(mask) - 1;
                     unsigned long long int pos;
                     if (laneIdx == leader) {
-                        pos = atomicAdd(changed, (unsigned long long int)__popc(mask));
+                        pos = atomicAdd(next_frontier_size, (unsigned long long int)__popc(mask));
 
                     }
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     //uint64_t mypos = atomicAdd(changed, 1);
                     pos = __shfl_sync(mask, pos, leader);
 
                     unsigned long long int mypos = (pos) + __popc(mask & ((1 << laneIdx) - 1));
 
-                    next_frontier[mypos] = next;
+                    next_frontier[mypos] = neighbor;
 
                 }
 
@@ -483,28 +483,28 @@ void kernel_frontier_baseline_pc(unsigned int *label, const unsigned int level, 
 }
 
 __global__ __launch_bounds__(128,16)
-void kernel_frontier_coalesce_pc(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
-                                const uint64_t *vertexList, array_d_t<uint64_t>* da, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+void kernel_frontier_coalesce_pc(unsigned int *labels, const unsigned int level, const uint64_t vertex_count,
+                                const uint64_t *vertex_offsets, array_d_t<uint64_t>* da, const uint64_t frontier_size, unsigned long long int *next_frontier_size,
+                                const uint32_t *current_frontier, uint32_t *next_frontier) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
-    if (warpIdx < curr_frontier_size) {
-        const uint32_t nid = curr_frontier[warpIdx];
-        const uint64_t start = vertexList[nid];
+    if (warpIdx < frontier_size) {
+        const uint32_t vertex = current_frontier[warpIdx];
+        const uint64_t start = vertex_offsets[vertex];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[nid+1];
+        const uint64_t end = vertex_offsets[vertex+1];
 
 
         for (uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
-                const EdgeT next = da->seq_read(i);
+                const EdgeT neighbor = da->seq_read(i);
 
-                if(label[next] == MYINFINITY) {
-                    uint32_t prev = atomicExch(label+next, level+1);
-                    if (prev == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
+                    uint32_t prev = atomicExch(labels+neighbor, level+1);
+                    if (prev == UNVISITED) {
 
 
                         //label[next] = level + 1;
@@ -512,12 +512,12 @@ void kernel_frontier_coalesce_pc(unsigned int *label, const unsigned int level, 
                         uint32_t leader = __ffs(mask) - 1;
                         unsigned long long pos;
                         if (laneIdx == leader)
-                            pos = atomicAdd(changed, __popc(mask));
+                            pos = atomicAdd(next_frontier_size, __popc(mask));
                         pos = __shfl_sync(mask, pos, leader);
                         uint64_t mypos = pos + __popc(mask & ((1 << laneIdx) - 1));
 
                         //uint64_t mypos = atomicAdd(changed, 1);
-                        next_frontier[mypos] = next;
+                        next_frontier[mypos] = neighbor;
                     }
 
                 }
@@ -528,41 +528,41 @@ void kernel_frontier_coalesce_pc(unsigned int *label, const unsigned int level, 
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int level, const uint64_t vertex_count,
-                                const uint64_t *vertexList, array_d_t<uint64_t>* da, const uint64_t curr_frontier_size, unsigned long long int *changed,
-                                const uint32_t *curr_frontier, uint32_t *next_frontier) {
+void kernel_frontier_coalesce_ptr_pc(unsigned int *labels, const unsigned int level, const uint64_t vertex_count,
+                                const uint64_t *vertex_offsets, array_d_t<uint64_t>* da, const uint64_t frontier_size, unsigned long long int *next_frontier_size,
+                                const uint32_t *current_frontier, uint32_t *next_frontier) {
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
 
-    if (warpIdx < curr_frontier_size) {
+    if (warpIdx < frontier_size) {
         bam_ptr<uint64_t> ptr(da);
-        const uint32_t nid = curr_frontier[warpIdx];
-        const uint64_t start = vertexList[nid];
+        const uint32_t vertex = current_frontier[warpIdx];
+        const uint64_t start = vertex_offsets[vertex];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[nid+1];
+        const uint64_t end = vertex_offsets[vertex+1];
 
 
         for (uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
                 //const EdgeT next = da->seq_read(i);
-                const EdgeT next = ptr[i];
+                const EdgeT neighbor = ptr[i];
 
-                if(label[next] == MYINFINITY) {
-                    uint32_t prev = atomicExch(label+next, level+1);
-                    if (prev == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
+                    uint32_t prev = atomicExch(labels+neighbor, level+1);
+                    if (prev == UNVISITED) {
                         //label[next] = level + 1;
                         uint32_t mask = __activemask();
                         uint32_t leader = __ffs(mask) - 1;
                         unsigned long long pos;
                         if (laneIdx == leader)
-                            pos = atomicAdd(changed, __popc(mask));
+                            pos = atomicAdd(next_frontier_size, __popc(mask));
                         pos = __shfl_sync(mask, pos, leader);
                         uint64_t mypos = pos + __popc(mask & ((1 << laneIdx) - 1));
 
                         //uint64_t mypos = atomicAdd(changed, 1);
-                        next_frontier[mypos] = next;
+                        next_frontier[mypos] = neighbor;
                     }
 
                 }
@@ -571,7 +571,7 @@ void kernel_frontier_coalesce_ptr_pc(unsigned int *label, const unsigned int lev
     }
 }
 
-struct BfsFrontierTaskPayload {
+struct BfsTask {
     uint32_t vertex;
     uint32_t queue_hint;
     uint64_t current_edge;
@@ -588,33 +588,33 @@ struct BfsFrontierTaskPayload {
  * READY task while one or more pages are PENDING.
  */
 __global__ __launch_bounds__(kFrontierWindowThreads)
-void kernel_frontier_window_pc(unsigned int* label,
+void kernel_frontier_window(unsigned int* labels,
                               const unsigned int level,
                               const uint64_t vertex_count,
-                              const uint64_t* vertex_list,
+                              const uint64_t* vertex_offsets,
                               array_d_t<uint64_t>* edge_array,
                               const uint64_t frontier_size,
                               unsigned long long* next_frontier_size,
                               const uint32_t* current_frontier,
                               uint32_t* next_frontier,
                               const FrontierWindowMode mode,
-                              const uint32_t window,
+                              const uint32_t window_size,
                               const uint64_t worker_warps,
-                              AsyncPageCacheStats* stats)
+                              AsyncStats* stats)
 {
-    __shared__ AsyncPageCacheTask<BfsFrontierTaskPayload>
+    __shared__ AsyncTask<BfsTask>
         tasks[kFrontierWindowWarpsPerBlock][kMaxAsyncPageCacheWindow];
-    __shared__ uint64_t next_task[kFrontierWindowWarpsPerBlock];
+    __shared__ uint64_t next_frontier_index[kFrontierWindowWarpsPerBlock];
     __shared__ int selected_task[kFrontierWindowWarpsPerBlock];
     __shared__ int keep_running[kFrontierWindowWarpsPerBlock];
 
-    const uint32_t local_warp = threadIdx.x >> 5;
+    const uint32_t warp_in_block = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint64_t warp_id =
         static_cast<uint64_t>(blockIdx.x) *
-            kFrontierWindowWarpsPerBlock + local_warp;
-    const uint32_t effective_window =
-        mode == FRONTIER_WINDOW_SYNC ? 1u : window;
+            kFrontierWindowWarpsPerBlock + warp_in_block;
+    const uint32_t effective_window_size =
+        mode == FRONTIER_WINDOW_SYNC ? 1u : window_size;
     range_d_t<uint64_t>* range = &edge_array->d_ranges[0];
 
     if (warp_id >= worker_warps) {
@@ -622,155 +622,155 @@ void kernel_frontier_window_pc(unsigned int* label,
     }
 
     if (lane == 0) {
-        next_task[local_warp] = warp_id;
-        selected_task[local_warp] = -1;
-        keep_running[local_warp] = 1;
-        for (uint32_t slot = 0; slot < effective_window; ++slot) {
-            reset_async_page_cache_task(&tasks[local_warp][slot]);
+        next_frontier_index[warp_in_block] = warp_id;
+        selected_task[warp_in_block] = -1;
+        keep_running[warp_in_block] = 1;
+        for (uint32_t task_slot = 0; task_slot < effective_window_size; ++task_slot) {
+            reset_async_page_cache_task(&tasks[warp_in_block][task_slot]);
         }
     }
     __syncwarp();
 
-    while (keep_running[local_warp] != 0) {
+    while (keep_running[warp_in_block] != 0) {
         if (lane == 0) {
-            int selected = -1;
-            uint32_t pending = 0;
+            int selected_slot = -1;
+            uint32_t pending_count = 0;
             bool any_active = false;
 
-            for (uint32_t slot = 0; slot < effective_window; ++slot) {
-                AsyncPageCacheTask<BfsFrontierTaskPayload>* task =
-                    &tasks[local_warp][slot];
+            for (uint32_t task_slot = 0; task_slot < effective_window_size; ++task_slot) {
+                AsyncTask<BfsTask>* task =
+                    &tasks[warp_in_block][task_slot];
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY &&
-                    next_task[local_warp] < frontier_size) {
-                    const uint64_t frontier_index = next_task[local_warp];
+                if (task->state == TaskState::Empty &&
+                    next_frontier_index[warp_in_block] < frontier_size) {
+                    const uint64_t frontier_index = next_frontier_index[warp_in_block];
                     const uint32_t vertex =
                         current_frontier[frontier_index];
-                    next_task[local_warp] += worker_warps;
-                    task->payload.vertex = vertex;
-                    task->payload.queue_hint =
+                    next_frontier_index[warp_in_block] += worker_warps;
+                    task->data.vertex = vertex;
+                    task->data.queue_hint =
                         static_cast<uint32_t>(frontier_index);
-                    task->payload.current_edge = vertex_list[vertex];
-                    task->payload.edge_end = vertex_list[vertex + 1];
-                    task->token = {};
+                    task->data.current_edge = vertex_offsets[vertex];
+                    task->data.edge_end = vertex_offsets[vertex + 1];
+                    task->page_request = {};
                     task->suspended = 0;
                     task->submission_counted = 0;
                     task->eviction_counted = 0;
                     task->follower_counted = 0;
-                    task->state = task->payload.current_edge <
-                                          task->payload.edge_end ?
-                        ASYNC_PAGE_CACHE_TASK_WAITING :
-                        ASYNC_PAGE_CACHE_TASK_EMPTY;
+                    task->state = task->data.current_edge <
+                                          task->data.edge_end ?
+                        TaskState::Waiting :
+                        TaskState::Empty;
                 }
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY) {
+                if (task->state == TaskState::Empty) {
                     continue;
                 }
                 any_active = true;
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_WAITING) {
+                if (task->state == TaskState::Waiting) {
                     uint32_t cache_slot = 0;
                     PageCacheReadStatus status;
-                    const uint64_t current_edge = task->payload.current_edge;
+                    const uint64_t current_edge = task->data.current_edge;
                     const uint64_t logical_page = range->get_page(current_edge);
-                    const uint64_t byte_in_page =
+                    const uint64_t page_byte_offset =
                         range->get_subindex(current_edge);
                     const uint64_t edges_in_page =
-                        (range->cache.page_size - byte_in_page) /
+                        (range->cache.page_size - page_byte_offset) /
                         sizeof(uint64_t);
-                    const uint64_t remaining =
-                        task->payload.edge_end - current_edge;
-                    const uint64_t page_edges =
-                        remaining < edges_in_page ? remaining : edges_in_page;
+                    const uint64_t remaining_edges =
+                        task->data.edge_end - current_edge;
+                    const uint64_t page_edge_count =
+                        remaining_edges < edges_in_page ? remaining_edges : edges_in_page;
 
-                    task->payload.logical_page = logical_page;
-                    task->payload.page_edge_end = current_edge + page_edges;
-                    if (task->token.pin_held) {
+                    task->data.logical_page = logical_page;
+                    task->data.page_edge_end = current_edge + page_edge_count;
+                    if (task->page_request.pin_held) {
                         status = range->poll_page_read_async(
-                            &task->token, 8, &cache_slot);
+                            &task->page_request, 8, &cache_slot);
                     } else {
                         status = range->try_acquire_page_async(
                             logical_page,
-                            task->payload.queue_hint,
-                            static_cast<uint32_t>(page_edges),
-                            static_cast<uint32_t>(page_edges < 32 ?
-                                page_edges : 32),
+                            task->data.queue_hint,
+                            static_cast<uint32_t>(page_edge_count),
+                            static_cast<uint32_t>(page_edge_count < 32 ?
+                                page_edge_count : 32),
                             false,
-                            &task->token,
+                            &task->page_request,
                             &cache_slot);
                     }
 
                     if (!task->eviction_counted &&
-                        task->token.phase ==
+                        task->page_request.phase ==
                             PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT) {
                         atomicAdd(&stats->eviction_writebacks, 1ULL);
                         task->eviction_counted = 1;
                     }
                     if (!task->submission_counted &&
-                        task->token.phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
-                        atomicAdd(&stats->submitted, 1ULL);
+                        task->page_request.phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
+                        atomicAdd(&stats->submitted_reads, 1ULL);
                         task->submission_counted = 1;
                     }
                     if (!task->follower_counted &&
-                        task->token.phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
+                        task->page_request.phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
                         atomicAdd(&stats->duplicate_miss_joined, 1ULL);
                         task->follower_counted = 1;
                     }
 
                     if (status == PAGE_CACHE_READ_READY) {
-                        task->state = ASYNC_PAGE_CACHE_TASK_READY;
+                        task->state = TaskState::Ready;
                         if (task->suspended) {
-                            atomicAdd(&stats->resumed, 1ULL);
+                            atomicAdd(&stats->resume_count, 1ULL);
                         }
                     } else if (status == PAGE_CACHE_READ_PENDING ||
                                status == PAGE_CACHE_READ_RETRY) {
                         if (!task->suspended) {
                             task->suspended = 1;
-                            atomicAdd(&stats->suspended, 1ULL);
+                            atomicAdd(&stats->suspend_count, 1ULL);
                         }
                         if (status == PAGE_CACHE_READ_RETRY) {
-                            atomicAdd(&stats->retries, 1ULL);
+                            atomicAdd(&stats->retry_count, 1ULL);
                         }
-                        ++pending;
+                        ++pending_count;
                     } else {
-                        atomicAdd(&stats->errors, 1ULL);
+                        atomicAdd(&stats->error_count, 1ULL);
                         page_cache_remote_fail(
                             "frontier-window BFS adjacency read failed",
-                            task->token.request.remote_queue,
-                            task->token.request.opcode,
+                            task->page_request.request.remote_queue,
+                            task->page_request.request.opcode,
                             range->get_backing_page(logical_page) *
                                 range->cache.n_blocks_per_page,
                             range->cache.n_blocks_per_page,
-                            task->token.cache_slot,
-                            task->token.error != 0 ? task->token.error : -EIO);
+                            task->page_request.cache_slot,
+                            task->page_request.error != 0 ? task->page_request.error : -EIO);
                     }
                 }
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_READY &&
-                    selected < 0) {
-                    selected = static_cast<int>(slot);
+                if (task->state == TaskState::Ready &&
+                    selected_slot < 0) {
+                    selected_slot = static_cast<int>(task_slot);
                 }
             }
 
-            atomicMax(&stats->max_pending_per_warp, pending);
-            if (selected >= 0 && pending != 0) {
+            atomicMax(&stats->max_pending_per_warp, pending_count);
+            if (selected_slot >= 0 && pending_count != 0) {
                 atomicAdd(&stats->ready_while_pending, 1ULL);
             }
-            selected_task[local_warp] = selected;
-            keep_running[local_warp] =
-                selected >= 0 || any_active ||
-                next_task[local_warp] < frontier_size;
+            selected_task[warp_in_block] = selected_slot;
+            keep_running[warp_in_block] =
+                selected_slot >= 0 || any_active ||
+                next_frontier_index[warp_in_block] < frontier_size;
         }
         __syncwarp();
 
-        const int selected = selected_task[local_warp];
-        if (selected >= 0) {
-            AsyncPageCacheTask<BfsFrontierTaskPayload>* task =
-                &tasks[local_warp][selected];
+        const int selected_slot = selected_task[warp_in_block];
+        if (selected_slot >= 0) {
+            AsyncTask<BfsTask>* task =
+                &tasks[warp_in_block][selected_slot];
             uint8_t* page = reinterpret_cast<uint8_t*>(
-                range->get_cache_page_addr(task->token.cache_slot));
-            const uint64_t page_first_edge = task->payload.current_edge;
-            const uint64_t page_edge_end = task->payload.page_edge_end;
+                range->get_cache_page_addr(task->page_request.cache_slot));
+            const uint64_t page_first_edge = task->data.current_edge;
+            const uint64_t page_edge_end = task->data.page_edge_end;
             const uint64_t first_byte = range->get_subindex(page_first_edge);
 
             for (uint64_t edge_base = page_first_edge;
@@ -786,9 +786,9 @@ void kernel_frontier_window_pc(unsigned int* label,
                         page + byte_offset);
                 }
                 if (edge < page_edge_end && neighbor < vertex_count) {
-                    discovered = atomicCAS(label + neighbor,
-                                           static_cast<unsigned int>(MYINFINITY),
-                                           level + 1) == MYINFINITY;
+                    discovered = atomicCAS(labels + neighbor,
+                                           static_cast<unsigned int>(UNVISITED),
+                                           level + 1) == UNVISITED;
                 }
                 const uint32_t discovered_mask =
                     __ballot_sync(0xffffffffu, discovered);
@@ -811,19 +811,19 @@ void kernel_frontier_window_pc(unsigned int* label,
             __syncwarp();
 
             if (lane == 0) {
-                range->release_page_async(&task->token);
-                task->payload.current_edge = task->payload.page_edge_end;
-                if (task->payload.current_edge >= task->payload.edge_end) {
+                range->release_page_async(&task->page_request);
+                task->data.current_edge = task->data.page_edge_end;
+                if (task->data.current_edge >= task->data.edge_end) {
                     reset_async_page_cache_task(task);
                 } else {
-                    task->state = ASYNC_PAGE_CACHE_TASK_WAITING;
+                    task->state = TaskState::Waiting;
                     task->suspended = 0;
                     task->submission_counted = 0;
                     task->eviction_counted = 0;
                     task->follower_counted = 0;
                 }
             }
-        } else if (keep_running[local_warp] != 0) {
+        } else if (keep_running[warp_in_block] != 0) {
             /* In sync mode window is exactly one, so PENDING can only return
              * here and the warp polls the same task again.  Async mode has
              * already scanned every slot for another READY task. */
@@ -835,32 +835,32 @@ void kernel_frontier_window_pc(unsigned int* label,
 
 
 
-__global__ void kernel_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count, 
-                        const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, unsigned long long int *globalvisitedcount_d, unsigned long long int *vertexVisitCount_d
+__global__ void kernel_baseline(uint32_t *labels, const uint32_t level, const uint64_t vertex_count,
+                        const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, unsigned long long int *globalvisitedcount_d, unsigned long long int *vertexVisitCount_d
     ) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
 
     // if(tid==0)
     //         printf("Warning: The code is not optimal because of additional counters added for profiling\n");
 
-    if(tid < vertex_count && label[tid] == level) {
-        const uint64_t start = vertexList[tid];
-        const uint64_t end = vertexList[tid+1];
+    if(tid < vertex_count && labels[tid] == level) {
+        const uint64_t start = vertex_offsets[tid];
+        const uint64_t end = vertex_offsets[tid+1];
 
         for(uint64_t i = start; i < end; i++) {
-            const EdgeT next = edgeList[i];
+            const EdgeT neighbor = edges[i];
             //performance code
             // atomicAdd(&vertexVisitCount_d[next], 1);
 
-            if(label[next] == MYINFINITY) {
+            if(labels[neighbor] == UNVISITED) {
                 //performance code
-                // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)MYINFINITY,(unsigned int)(level+1));
-                // if(pre_val == MYINFINITY){
-                //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertexList[next+1] - vertexList[next]));
+                // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)UNVISITED,(unsigned int)(level+1));
+                // if(pre_val == UNVISITED){
+                //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertex_offsets[next+1] - vertex_offsets[next]));
                 // }
                 // *changed = true;
 
-                label[next] = level + 1;
+                labels[neighbor] = level + 1;
                 *changed = true;
             }
         }
@@ -870,8 +870,8 @@ __global__ void kernel_baseline(uint32_t *label, const uint32_t level, const uin
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_baseline_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count,
-                        const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, unsigned long long int *globalvisitedcount_d, unsigned long long int *vertexVisitCount_d
+void kernel_baseline_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count,
+                        const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, unsigned long long int *globalvisitedcount_d, unsigned long long int *vertexVisitCount_d
     ) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
 
@@ -879,26 +879,26 @@ void kernel_baseline_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t
     // if(tid==0)
     //         printf("Warning: The code is not optimal because of additional counters added for profiling\n");
 
-    if(tid < vertex_count && label[tid] == level) {
-        const uint64_t start = vertexList[tid];
-        const uint64_t end = vertexList[tid+1];
+    if(tid < vertex_count && labels[tid] == level) {
+        const uint64_t start = vertex_offsets[tid];
+        const uint64_t end = vertex_offsets[tid+1];
 
         for(uint64_t i = start; i < end; i++) {
             //EdgeT next = da->seq_read(i);
-            EdgeT next = da->seq_read(i);
+            EdgeT neighbor = da->seq_read(i);
 //                printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
             //performance code
             // atomicAdd(&vertexVisitCount_d[next], 1);
 
-            if(label[next] == MYINFINITY) {
+            if(labels[neighbor] == UNVISITED) {
                 //performance code
-                // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)MYINFINITY,(unsigned int)(level+1));
-                // if(pre_val == MYINFINITY){
-                //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertexList[next+1] - vertexList[next]));
+                // unsigned int pre_val = atomicCAS(&(label[next]),(unsigned int)UNVISITED,(unsigned int)(level+1));
+                // if(pre_val == UNVISITED){
+                //     atomicAdd(&globalvisitedcount_d[0], (unsigned long long int)(vertex_offsets[next+1] - vertex_offsets[next]));
                 // }
                 // *changed = true;
 
-                label[next] = level + 1;
+                labels[neighbor] = level + 1;
                 *changed = true;
             }
         }
@@ -909,28 +909,28 @@ void kernel_baseline_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t
 
 
 
-__global__ void kernel_coalesce(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed) {
+__global__ void kernel_coalesce(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
     
-    if(warpIdx < vertex_count && label[warpIdx] == level) {
-        const uint64_t start = vertexList[warpIdx];
+    if(warpIdx < vertex_count && labels[warpIdx] == level) {
+        const uint64_t start = vertex_offsets[warpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[warpIdx+1];
+        const uint64_t end = vertex_offsets[warpIdx+1];
 
         for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
 //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
             if (i >= start) {
-                const EdgeT next = edgeList[i];
+                const EdgeT neighbor = edges[i];
   //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
 
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -942,27 +942,27 @@ __global__ void kernel_coalesce(uint32_t *label, const uint32_t level, const uin
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed) {
+void kernel_coalesce_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
     //array_d_t<uint64_t> d_array = *da;
-    if(warpIdx < vertex_count && label[warpIdx] == level) {
-        const uint64_t start = vertexList[warpIdx];
+    if(warpIdx < vertex_count && labels[warpIdx] == level) {
+        const uint64_t start = vertex_offsets[warpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[warpIdx+1];
+        const uint64_t end = vertex_offsets[warpIdx+1];
 
         for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
-                //const EdgeT next = edgeList[i];
+                //const EdgeT next = edges[i];
                 //EdgeT next = da->seq_read(i);
-                EdgeT next = da->seq_read(i);
+                EdgeT neighbor = da->seq_read(i);
 //                printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu\n", tid, (unsigned long long)level, (unsigned long long)next);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -971,28 +971,28 @@ void kernel_coalesce_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t
 }
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed) {
+void kernel_coalesce_ptr_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
     //array_d_t<uint64_t> d_array = *da;
-    if(warpIdx < vertex_count && label[warpIdx] == level) {
+    if(warpIdx < vertex_count && labels[warpIdx] == level) {
         bam_ptr<uint64_t> ptr(da);
-        const uint64_t start = vertexList[warpIdx];
+        const uint64_t start = vertex_offsets[warpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[warpIdx+1];
+        const uint64_t end = vertex_offsets[warpIdx+1];
 
         for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
-                //const EdgeT next = edgeList[i];
+                //const EdgeT next = edges[i];
                 //EdgeT next = da->seq_read(i);
-                EdgeT next = ptr[i];
+                EdgeT neighbor = ptr[i];
 //                printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu\n", tid, (unsigned long long)level, (unsigned long long)next);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -1003,30 +1003,30 @@ void kernel_coalesce_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_coarse(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t coarse) {
+void kernel_coalesce_coarse(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t coarse) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
     
     for(uint64_t j = 0; j < coarse; j++){
         uint64_t cwarpIdx = warpIdx * coarse + j;
-        if(cwarpIdx < vertex_count && label[cwarpIdx] == level) {
-            const uint64_t start = vertexList[cwarpIdx];
+        if(cwarpIdx < vertex_count && labels[cwarpIdx] == level) {
+            const uint64_t start = vertex_offsets[cwarpIdx];
             const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-            const uint64_t end = vertexList[cwarpIdx+1];
+            const uint64_t end = vertex_offsets[cwarpIdx+1];
 
             for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
     //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
                 if (i >= start) {
-                    const EdgeT next = edgeList[i];
+                    const EdgeT neighbor = edges[i];
     //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                    if(label[next] == MYINFINITY) {
+                    if(labels[neighbor] == UNVISITED) {
 
                     //    if(level ==0)
                     //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                        label[next] = level + 1;
+                        labels[neighbor] = level + 1;
                         *changed = true;
                     }
                 }
@@ -1039,7 +1039,7 @@ void kernel_coalesce_coarse(uint32_t *label, const uint32_t level, const uint64_
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t coarse) {
+void kernel_coalesce_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t coarse) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
@@ -1047,22 +1047,22 @@ void kernel_coalesce_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, con
 
     for(uint64_t j = 0; j < coarse; j++){
         uint64_t cwarpIdx = warpIdx * coarse + j;
-        if(cwarpIdx < vertex_count && label[cwarpIdx] == level) {
-            const uint64_t start = vertexList[cwarpIdx];
+        if(cwarpIdx < vertex_count && labels[cwarpIdx] == level) {
+            const uint64_t start = vertex_offsets[cwarpIdx];
             const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-            const uint64_t end = vertexList[cwarpIdx+1];
+            const uint64_t end = vertex_offsets[cwarpIdx+1];
 
             for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
     //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
                 if (i >= start) {
-                    // const EdgeT next = edgeList[i];
-                    EdgeT next = ptr[i];
+                    // const EdgeT next = edges[i];
+                    EdgeT neighbor = ptr[i];
     //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
-                    if(label[next] == MYINFINITY) {
+                    if(labels[neighbor] == UNVISITED) {
                     //    if(level ==0)
                     //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                        label[next] = level + 1;
+                        labels[neighbor] = level + 1;
                         *changed = true;
                     }
                 }
@@ -1077,7 +1077,7 @@ void kernel_coalesce_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, con
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_hash(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t stride) {
+void kernel_coalesce_hash(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t stride) {
     const uint64_t oldtid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t oldwarpIdx = oldtid >> WARP_SHIFT;
     const uint64_t laneIdx = oldtid & ((1 << WARP_SHIFT) - 1);
@@ -1086,23 +1086,23 @@ void kernel_coalesce_hash(uint32_t *label, const uint32_t level, const uint64_t 
     const uint64_t nep = (vertex_count+(STRIDE))/(STRIDE); 
     uint64_t warpIdx = (oldwarpIdx/nep) + ((oldwarpIdx % nep)*(STRIDE));
     
-    if(warpIdx < vertex_count && label[warpIdx] == level) {
-        const uint64_t start = vertexList[warpIdx];
+    if(warpIdx < vertex_count && labels[warpIdx] == level) {
+        const uint64_t start = vertex_offsets[warpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[warpIdx+1];
+        const uint64_t end = vertex_offsets[warpIdx+1];
 
         for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
 //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
             if (i >= start) {
-                const EdgeT next = edgeList[i];
+                const EdgeT neighbor = edges[i];
   //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
 
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -1113,7 +1113,7 @@ void kernel_coalesce_hash(uint32_t *label, const uint32_t level, const uint64_t 
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_hash_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t stride) {
+void kernel_coalesce_hash_ptr_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t stride) {
     const uint64_t oldtid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t oldwarpIdx = oldtid >> WARP_SHIFT;
     const uint64_t laneIdx = oldtid & ((1 << WARP_SHIFT) - 1);
@@ -1122,23 +1122,23 @@ void kernel_coalesce_hash_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const
     uint64_t warpIdx = (oldwarpIdx/nep) + ((oldwarpIdx % nep)*(STRIDE));
 
     //array_d_t<uint64_t> d_array = *da;
-    if(warpIdx < vertex_count && label[warpIdx] == level) {
+    if(warpIdx < vertex_count && labels[warpIdx] == level) {
         bam_ptr<uint64_t> ptr(da);
-        const uint64_t start = vertexList[warpIdx];
+        const uint64_t start = vertex_offsets[warpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[warpIdx+1];
+        const uint64_t end = vertex_offsets[warpIdx+1];
 
         for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
             if (i >= start) {
-                //const EdgeT next = edgeList[i];
+                //const EdgeT next = edges[i];
                 //EdgeT next = da->seq_read(i);
-                EdgeT next = ptr[i];
+                EdgeT neighbor = ptr[i];
 //                printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu\n", tid, (unsigned long long)level, (unsigned long long)next);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -1150,7 +1150,7 @@ void kernel_coalesce_hash_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_hash_coarse(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed,uint64_t coarse, uint64_t stride) {
+void kernel_coalesce_hash_coarse(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed,uint64_t coarse, uint64_t stride) {
     const uint64_t oldtid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t oldwarpIdx = oldtid >> WARP_SHIFT;
     const uint64_t laneIdx = oldtid & ((1 << WARP_SHIFT) - 1);
@@ -1161,23 +1161,23 @@ void kernel_coalesce_hash_coarse(uint32_t *label, const uint32_t level, const ui
     
     for(uint64_t j=0; j<coarse; j++){
         uint64_t warpIdx = cwarpIdx*coarse+j;
-        if(warpIdx < vertex_count && label[warpIdx] == level) {
-            const uint64_t start = vertexList[warpIdx];
+        if(warpIdx < vertex_count && labels[warpIdx] == level) {
+            const uint64_t start = vertex_offsets[warpIdx];
             const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-            const uint64_t end = vertexList[warpIdx+1];
+            const uint64_t end = vertex_offsets[warpIdx+1];
 
             for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
     //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
                 if (i >= start) {
-                    const EdgeT next = edgeList[i];
+                    const EdgeT neighbor = edges[i];
     //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                    if(label[next] == MYINFINITY) {
+                    if(labels[neighbor] == UNVISITED) {
 
                     //    if(level ==0)
                     //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                        label[next] = level + 1;
+                        labels[neighbor] = level + 1;
                         *changed = true;
                     }
                 }
@@ -1190,7 +1190,7 @@ void kernel_coalesce_hash_coarse(uint32_t *label, const uint32_t level, const ui
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_hash_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t coarse, uint64_t stride) {
+void kernel_coalesce_hash_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t coarse, uint64_t stride) {
     const uint64_t oldtid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t oldwarpIdx = oldtid >> WARP_SHIFT;
     const uint64_t laneIdx = oldtid & ((1 << WARP_SHIFT) - 1);
@@ -1202,24 +1202,24 @@ void kernel_coalesce_hash_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label
     
     for(uint64_t j=0; j<coarse; j++){
         uint64_t warpIdx = cwarpIdx*coarse+j;
-        if(warpIdx < vertex_count && label[warpIdx] == level) {
-            const uint64_t start = vertexList[warpIdx];
+        if(warpIdx < vertex_count && labels[warpIdx] == level) {
+            const uint64_t start = vertex_offsets[warpIdx];
             const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-            const uint64_t end = vertexList[warpIdx+1];
+            const uint64_t end = vertex_offsets[warpIdx+1];
 
             for(uint64_t i = shift_start + laneIdx; i < end; i += WARP_SIZE) {
     //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
                 if (i >= start) {
-                    // const EdgeT next = edgeList[i];
-                    EdgeT next = ptr[i];
+                    // const EdgeT next = edges[i];
+                    EdgeT neighbor = ptr[i];
                     //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                    if(label[next] == MYINFINITY) {
+                    if(labels[neighbor] == UNVISITED) {
 
                     //    if(level ==0)
                     //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                        label[next] = level + 1;
+                        labels[neighbor] = level + 1;
                         *changed = true;
                     }
                 }
@@ -1232,7 +1232,7 @@ void kernel_coalesce_hash_coarse_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_hash_half(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t stride) {
+void kernel_coalesce_hash_half(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t stride) {
     const uint64_t oldtid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t oldhalfwarpIdx = oldtid >> 4;
     const uint64_t halflaneIdx = oldtid & ((1 << 4) - 1);
@@ -1241,23 +1241,23 @@ void kernel_coalesce_hash_half(uint32_t *label, const uint32_t level, const uint
     const uint64_t nep = (vertex_count+(STRIDE))/(STRIDE); 
     uint64_t halfwarpIdx = (oldhalfwarpIdx/nep) + ((oldhalfwarpIdx % nep)*(STRIDE));
     
-    if(halfwarpIdx < vertex_count && label[halfwarpIdx] == level) {
-        const uint64_t start = vertexList[halfwarpIdx];
+    if(halfwarpIdx < vertex_count && labels[halfwarpIdx] == level) {
+        const uint64_t start = vertex_offsets[halfwarpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[halfwarpIdx+1];
+        const uint64_t end = vertex_offsets[halfwarpIdx+1];
 
         for(uint64_t i = shift_start + halflaneIdx; i < end; i += 16) {
 //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
             if (i >= start) {
-                const EdgeT next = edgeList[i];
+                const EdgeT neighbor = edges[i];
   //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
 
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -1268,7 +1268,7 @@ void kernel_coalesce_hash_half(uint32_t *label, const uint32_t level, const uint
 
 
 __global__ __launch_bounds__(128,16)
-void kernel_coalesce_hash_half_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t stride) {
+void kernel_coalesce_hash_half_ptr_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t stride) {
     const uint64_t oldtid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t oldhalfwarpIdx = oldtid >> 4;
     const uint64_t halflaneIdx = oldtid & ((1 << 4) - 1);
@@ -1277,24 +1277,24 @@ void kernel_coalesce_hash_half_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, 
     const uint64_t nep = (vertex_count+(STRIDE))/(STRIDE); 
     uint64_t halfwarpIdx = (oldhalfwarpIdx/nep) + ((oldhalfwarpIdx % nep)*(STRIDE));
     
-    if(halfwarpIdx < vertex_count && label[halfwarpIdx] == level) {
-        const uint64_t start = vertexList[halfwarpIdx];
+    if(halfwarpIdx < vertex_count && labels[halfwarpIdx] == level) {
+        const uint64_t start = vertex_offsets[halfwarpIdx];
         const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-        const uint64_t end = vertexList[halfwarpIdx+1];
+        const uint64_t end = vertex_offsets[halfwarpIdx+1];
         bam_ptr<uint64_t> ptr(da);
 
         for(uint64_t i = shift_start + halflaneIdx; i < end; i += 16) {
 //        printf("Inside kernel %llu %llu %llu\n", (unsigned long long) i, (unsigned long long)start, (unsigned long long) (end-start));
 
             if (i >= start) {
-                EdgeT next = ptr[i];
+                EdgeT neighbor = ptr[i];
   //printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                if(label[next] == MYINFINITY) {
+                if(labels[neighbor] == UNVISITED) {
 
                 //    if(level ==0)
                 //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                    label[next] = level + 1;
+                    labels[neighbor] = level + 1;
                     *changed = true;
                 }
             }
@@ -1305,7 +1305,7 @@ void kernel_coalesce_hash_half_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, 
 
 
 
-__global__ void kernel_coalesce_chunk(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed) {
+__global__ void kernel_coalesce_chunk(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
@@ -1320,17 +1320,17 @@ __global__ void kernel_coalesce_chunk(uint32_t *label, const uint32_t level, con
     }
 
     for(uint32_t i = chunkIdx; i < chunk_size + chunkIdx; i++) {
-        if(label[i] == level) {
-            const uint64_t start = vertexList[i];
+        if(labels[i] == level) {
+            const uint64_t start = vertex_offsets[i];
             const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-            const uint64_t end = vertexList[i+1];
+            const uint64_t end = vertex_offsets[i+1];
 
             for(uint64_t j = shift_start + laneIdx; j < end; j += WARP_SIZE) {
                 if (j >= start) {
-                    const EdgeT next = edgeList[j];
+                    const EdgeT neighbor = edges[j];
           
-                    if(label[next] == MYINFINITY) {
-                        label[next] = level + 1;
+                    if(labels[neighbor] == UNVISITED) {
+                        labels[neighbor] = level + 1;
                         *changed = true;
                     }
                 }
@@ -1341,7 +1341,7 @@ __global__ void kernel_coalesce_chunk(uint32_t *label, const uint32_t level, con
 
 
 __global__  __launch_bounds__(1024,2)
-void kernel_coalesce_chunk_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed) {
+void kernel_coalesce_chunk_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed) {
     const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t warpIdx = tid >> WARP_SHIFT;
     const uint64_t laneIdx = tid & ((1 << WARP_SHIFT) - 1);
@@ -1358,20 +1358,20 @@ void kernel_coalesce_chunk_pc(array_d_t<uint64_t>* da, uint32_t *label, const ui
     }
 
     for(uint32_t i = chunkIdx; i < chunk_size + chunkIdx; i++) {
-        if(label[i] == level) {
-            const uint64_t start = vertexList[i];
+        if(labels[i] == level) {
+            const uint64_t start = vertex_offsets[i];
             const uint64_t shift_start = start & 0xFFFFFFFFFFFFFFF0;
-            const uint64_t end = vertexList[i+1];
+            const uint64_t end = vertex_offsets[i+1];
 
             for(uint64_t j = shift_start + laneIdx; j < end; j += WARP_SIZE) {
                 if (j >= start) {
-                    // const EdgeT next = edgeList[j];
+                    // const EdgeT next = edges[j];
                     //EdgeT next = da->seq_read(j);
-                    EdgeT next = ptr[j];
+                    EdgeT neighbor = ptr[j];
                     // printf("tid: %llu, idx: %llu next: %llu\n", (unsigned long long) tid, (unsigned long long) i, (unsigned long long) next);
 
-                    if(label[next] == MYINFINITY) {
-                        label[next] = level + 1;
+                    if(labels[neighbor] == UNVISITED) {
+                        labels[neighbor] = level + 1;
                         *changed = true;
                     }
                 }
@@ -1385,7 +1385,7 @@ void kernel_coalesce_chunk_pc(array_d_t<uint64_t>* da, uint32_t *label, const ui
 //TODO: change launch parameters. The number of warps to be launched equal to the number of cachelines. Each warp works on a cacheline. 
 //TODO: make it templated. 
 __global__ __launch_bounds__(128,16)
-void kernel_optimized(uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t* first_vertex, uint64_t num_elems_in_cl, uint64_t n_pages, uint64_t stride){
+void kernel_optimized(uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t* first_vertex, uint64_t num_elems_in_cl, uint64_t n_pages, uint64_t stride){
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t cwarpIdx = tid >> WARP_SHIFT;
@@ -1403,7 +1403,7 @@ void kernel_optimized(uint32_t *label, const uint32_t level, const uint64_t vert
 
         //for the first vertex iterator start is the clstart point while the end is either the clend or the cur_vertexid neighborlist end
         uint64_t start = clstart; 
-        uint64_t end   = vertexList[cur_vertexid+1];
+        uint64_t end   = vertex_offsets[cur_vertexid+1];
         bool stop      = false;
 
         // uint64_t itr = 0;
@@ -1418,15 +1418,15 @@ void kernel_optimized(uint32_t *label, const uint32_t level, const uint64_t vert
                     //           printf("called end >=clend and end is:%llu\n", end);
                 }
 
-                if(label[cur_vertexid] == level){
+                if(labels[cur_vertexid] == level){
                    for(uint64_t i = start + laneIdx; i < end; i += WARP_SIZE){
                     //            uint64_t val = (uint64_t)atomicAdd(&(totalcount_d[0]), 1);
                     //            printf("itr:%llu i:%llu laneIdx: %llu starts:%llu end:%llu cur_vertexid: %llu pre_atomicval:%llu\n",itr, i, laneIdx,start,  end, cur_vertexid, val);
-                       EdgeT next = edgeList[i];
-                       if(label[next] == MYINFINITY) {
+                       EdgeT neighbor = edges[i];
+                       if(labels[neighbor] == UNVISITED) {
                     //    if(level ==0)
                     //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                            label[next] = level + 1;
+                            labels[neighbor] = level + 1;
                             *changed = true;
                         }
                    }
@@ -1436,10 +1436,10 @@ void kernel_optimized(uint32_t *label, const uint32_t level, const uint64_t vert
                 //this implies there are more vertices to compute in the cacheline. So repeat the loop.
                 if(end < clend){
                     cur_vertexid = cur_vertexid + 1; //go to next elem in the vertexlist
-                    for (;(cur_vertexid < vertex_count) && (end == vertexList[cur_vertexid+1]);cur_vertexid++) {}
+                    for (;(cur_vertexid < vertex_count) && (end == vertex_offsets[cur_vertexid+1]);cur_vertexid++) {}
                     if(cur_vertexid < vertex_count){
-                        start        = vertexList[cur_vertexid]; 
-                        end          = vertexList[cur_vertexid+1]; 
+                        start        = vertex_offsets[cur_vertexid];
+                        end          = vertex_offsets[cur_vertexid+1];
                     }
                     else {
                         stop = true; 
@@ -1455,7 +1455,7 @@ void kernel_optimized(uint32_t *label, const uint32_t level, const uint64_t vert
 //TODO: change launch parameters. The number of warps to be launched equal to the number of cachelines. Each warp works on a cacheline. 
 //TODO: make it templated. 
 __global__ __launch_bounds__(128,16)
-void kernel_optimized_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertexList, const EdgeT *edgeList, uint64_t *changed, uint64_t* first_vertex, uint64_t num_elems_in_cl, uint64_t n_pages, uint64_t stride, uint64_t iter){
+void kernel_optimized_ptr_pc(array_d_t<uint64_t>* da, uint32_t *labels, const uint32_t level, const uint64_t vertex_count, const uint64_t *vertex_offsets, const EdgeT *edges, uint64_t *changed, uint64_t* first_vertex, uint64_t num_elems_in_cl, uint64_t n_pages, uint64_t stride, uint64_t iter){
     //const uint64_t tid = blockDim.x * BLOCK_NUM * blockIdx.y + blockDim.x * blockIdx.x + threadIdx.x;
     const uint64_t tid = blockDim.x * blockIdx.x + threadIdx.x;
 
@@ -1473,7 +1473,7 @@ void kernel_optimized_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uin
 
          //for the first vertex iterator start is the clstart point while the end is either the clend or the cur_vertexid neighborlist end
          uint64_t start = clstart; 
-         uint64_t end   = vertexList[cur_vertexid+1];
+         uint64_t end   = vertex_offsets[cur_vertexid+1];
          bool stop      = false;
          bam_ptr<uint64_t> ptr(da);
 
@@ -1489,16 +1489,16 @@ void kernel_optimized_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uin
                      //           printf("called end >=clend and end is:%llu\n", end);
                  }
 
-                 if(label[cur_vertexid] == level){
+                 if(labels[cur_vertexid] == level){
                     for(uint64_t i = start + laneIdx; i < end; i += WARP_SIZE){
                      //            uint64_t val = (uint64_t)atomicAdd(&(totalcount_d[0]), 1);
                             //printf("itr:%llu i:%llu laneIdx: %llu starts:%llu end:%llu cur_vertexid: %llu pre_atomicval:%llu\n",itr, i, laneIdx,start,  end, cur_vertexid, 0);
-                        EdgeT next = ptr[i];
+                        EdgeT neighbor = ptr[i];
                         //EdgeT next = da->seq_read(i); //[i];
-                        if(label[next] == MYINFINITY) {
+                        if(labels[neighbor] == UNVISITED) {
                      //    if(level ==0)
                      //            printf("tid:%llu, level:%llu, next: %llu start:%llu end:%llu\n", tid, (unsigned long long)level, (unsigned long long)next, (unsigned long long)start, (unsigned long long)end);
-                             label[next] = level + 1;
+                             labels[neighbor] = level + 1;
                              *changed = true;
                          }
                     }
@@ -1508,10 +1508,10 @@ void kernel_optimized_ptr_pc(array_d_t<uint64_t>* da, uint32_t *label, const uin
                  //this implies there are more vertices to compute in the cacheline. So repeat the loop.
                  if(end < clend){
                      cur_vertexid = cur_vertexid + 1; //go to next elem in the vertexlist
-                     for (;(cur_vertexid < vertex_count) && (end == vertexList[cur_vertexid+1]);cur_vertexid++) {}
+                     for (;(cur_vertexid < vertex_count) && (end == vertex_offsets[cur_vertexid+1]);cur_vertexid++) {}
                      if(cur_vertexid < vertex_count){
-                         start        = vertexList[cur_vertexid]; 
-                         end          = vertexList[cur_vertexid+1]; 
+                         start        = vertex_offsets[cur_vertexid];
+                         end          = vertex_offsets[cur_vertexid+1];
                      }
                      else {
                          stop = true; 
@@ -1562,37 +1562,37 @@ int main(int argc, char *argv[]) {
     std::string vertex_file, edge_file;
     std::string filename;
 
-    uint64_t changed_h, *changed_d;// no_src = false;
+    uint64_t work_count, *d_work_count;// no_src = false;
     int num_run = 0;// arg_num = 0;
     int total_run = 1;// arg_num = 0;
     impl_type type;
     mem_type mem;
     uint32_t *pad;
-    uint32_t *label_d, level, zero, iter;
-    uint64_t *vertexList_h, *vertexList_d;
-    EdgeT *edgeList_h = nullptr, *edgeList_d = nullptr;
+    uint32_t *d_labels, level, zero, iter;
+    uint64_t *h_vertex_offsets, *d_vertex_offsets;
+    EdgeT *h_edges = nullptr, *d_edges = nullptr;
     uint64_t vertex_count, edge_count, vertex_size, edge_size;
-    uint64_t typeT, src;
-    uint64_t numblocks, numthreads;
+    uint64_t typeT, source_vertex;
+    uint64_t block_count, threads_per_block;
     size_t freebyte, totalbyte;
 
-    float milliseconds;
-    double avg_milliseconds;
+    float traversal_time_ms;
+    double avg_traversal_time_ms;
 
-    uint64_t pc_page_size; 
-    uint64_t pc_pages;
+    uint64_t page_size;
+    uint64_t cache_page_count;
    
     try{
          //prepare from settings
          filename = std::string(settings.input); 
 
-         if(settings.src == 0) {
+         if(settings.source_vertex == 0) {
                  total_run = settings.repeat; 
-                 src = 0;
+                 source_vertex = 0;
          }
          else {
                  total_run = 1;
-                 src = settings.src; 
+                 source_vertex = settings.source_vertex;
          }
 
          type = (impl_type) settings.type;
@@ -1606,9 +1606,9 @@ int main(int argc, char *argv[]) {
          }
          mem = (mem_type) settings.memalloc; 
 
-         pc_page_size = settings.pageSize; 
-         if (pc_page_size < sizeof(uint64_t) ||
-             (pc_page_size & (pc_page_size - 1)) != 0) {
+         page_size = settings.pageSize;
+         if (page_size < sizeof(uint64_t) ||
+             (page_size & (page_size - 1)) != 0) {
              throw error("page_size must be a power of two and at least 8 bytes");
          }
          if (settings.executionMode == FRONTIER_WINDOW_ASYNC &&
@@ -1633,17 +1633,17 @@ int main(int argc, char *argv[]) {
 
          uint64_t tile_size = 4096;
          if(settings.tsize == 0)
-             tile_size = pc_page_size; 
+             tile_size = page_size;
          else
              tile_size = settings.tsize; 
 
-         if (settings.maxPageCacheSize < pc_page_size) {
+         if (settings.maxPageCacheSize < page_size) {
              throw error("maxPCSize must hold at least one page");
          }
-         pc_pages = settings.maxPageCacheSize / pc_page_size +
-                    (settings.maxPageCacheSize % pc_page_size != 0);
+         cache_page_count = settings.maxPageCacheSize / page_size +
+                    (settings.maxPageCacheSize % page_size != 0);
 
-         numthreads = settings.numThreads;
+         threads_per_block = settings.numThreads;
          
          cuda_err_chk(cudaSetDevice(settings.cudaDevice));
          
@@ -1675,9 +1675,9 @@ int main(int argc, char *argv[]) {
          printf("Vertex: %llu, ", vertex_count);
          vertex_size = (vertex_count+1) * sizeof(uint64_t);
 
-         vertexList_h = (uint64_t*)malloc(vertex_size);
+         h_vertex_offsets = (uint64_t*)malloc(vertex_size);
 
-         file.read((char*)vertexList_h, vertex_size);
+         file.read((char*)h_vertex_offsets, vertex_size);
          file.close();
 
         /*
@@ -1685,7 +1685,7 @@ int main(int argc, char *argv[]) {
         uint64_t  vertsample[] ={0,2,6,10,13,13,13,16,18,19,19,19,19,19,19,19,19,19,37,41} ;
 
         for(int vi = 0; vi < vertex_count+1; vi++)
-            vertexList_h[vi] = vertsample[vi];
+            h_vertex_offsets[vi] = vertsample[vi];
         */
 
          file.open(edge_file.c_str(), std::ios::in | std::ios::binary);
@@ -1709,13 +1709,13 @@ int main(int argc, char *argv[]) {
              edge_size += 4096 - (edge_size & 0xFFFULL);
          }
 
-         edgeList_h = NULL;
-         edgeList_d = NULL;
+         h_edges = NULL;
+         d_edges = NULL;
 
          // Allocate memory for GPU
-         cuda_err_chk(cudaMalloc((void**)&vertexList_d, vertex_size));
-         cuda_err_chk(cudaMalloc((void**)&label_d, vertex_count * sizeof(uint32_t)));
-         cuda_err_chk(cudaMalloc((void**)&changed_d, sizeof(uint64_t)));
+         cuda_err_chk(cudaMalloc((void**)&d_vertex_offsets, vertex_size));
+         cuda_err_chk(cudaMalloc((void**)&d_labels, vertex_count * sizeof(uint32_t)));
+         cuda_err_chk(cudaMalloc((void**)&d_work_count, sizeof(uint64_t)));
      
          std::vector<unsigned long long int> vertexVisitCount_h;
          unsigned long long int* vertexVisitCount_d;
@@ -1730,19 +1730,19 @@ int main(int argc, char *argv[]) {
 
          switch (mem) {
              case GPUMEM:
-                 edgeList_h = (EdgeT*)malloc(edge_size);
-                 file.read((char*)edgeList_h, edge_size);
+                 h_edges = (EdgeT*)malloc(edge_size);
+                 file.read((char*)h_edges, edge_size);
                 /*
                 for(int ei = 0; ei < edge_count; ei++)
-                    edgeList_h[ei] = edgesample[ei];
+                    h_edges[ei] = edgesample[ei];
                 */
-                 cuda_err_chk(cudaMalloc((void**)&edgeList_d, edge_size));
+                 cuda_err_chk(cudaMalloc((void**)&d_edges, edge_size));
                  file.close();
                  break;
              case UVM_READONLY:
-                 cuda_err_chk(cudaMallocManaged((void**)&edgeList_d, edge_size));
-                 file.read((char*)edgeList_d, edge_size);
-                 cuda_err_chk(advise_gpu_memory(edgeList_d, edge_size,
+                 cuda_err_chk(cudaMallocManaged((void**)&d_edges, edge_size));
+                 file.read((char*)d_edges, edge_size);
+                 cuda_err_chk(advise_gpu_memory(d_edges, edge_size,
                                                 cudaMemAdviseSetReadMostly,
                                                 settings.cudaDevice));
      
@@ -1758,21 +1758,21 @@ int main(int argc, char *argv[]) {
                  break;
              case UVM_DIRECT:
              {
-             /*    cuda_err_chk(cudaMallocManaged((void**)&edgeList_d, edge_size));
-                 // printf("Address is %p   %p\n", edgeList_d, &edgeList_d[0]); 
+             /*    cuda_err_chk(cudaMallocManaged((void**)&d_edges, edge_size));
+                 // printf("Address is %p   %p\n", d_edges, &d_edges[0]);
                  high_resolution_clock::time_point ft1 = high_resolution_clock::now();
-                 file.read((char*)edgeList_d, edge_size);
+                 file.read((char*)d_edges, edge_size);
                  file.close();
                  high_resolution_clock::time_point ft2 = high_resolution_clock::now();
                  duration<double> time_span = duration_cast<duration<double>>(ft2 -ft1);
                  std::cout<< "edge file read time: "<< time_span.count() <<std::endl;
-                 cuda_err_chk(cudaMemAdvise(edgeList_d, edge_size, cudaMemAdviseSetAccessedBy, settings.cudaDevice));
+                 cuda_err_chk(cudaMemAdvise(d_edges, edge_size, cudaMemAdviseSetAccessedBy, settings.cudaDevice));
                  break;
              */
 
                  file.close();
                  for (uint64_t i = 0; i < vertex_count + 1; i++) {
-                     vertexList_h[i] += 2;
+                     h_vertex_offsets[i] += 2;
                  }   
                  int fd = open(edge_file.c_str(), O_RDONLY | O_DIRECT);
                  FILE *file_temp = fdopen(fd, "rb");
@@ -1782,14 +1782,14 @@ int main(int argc, char *argv[]) {
                  }   
                  uint64_t edge_count_4k_aligned = ((edge_count + 2 + 4096 / sizeof(uint64_t)) / (4096 / sizeof(uint64_t))) * (4096 / sizeof(uint64_t));
                  uint64_t edge_size_4k_aligned = edge_count_4k_aligned * sizeof(uint64_t);
-                 cuda_err_chk(cudaMallocManaged((void**)&edgeList_d, edge_size_4k_aligned));
-                 cuda_err_chk(advise_gpu_memory(edgeList_d,
+                 cuda_err_chk(cudaMallocManaged((void**)&d_edges, edge_size_4k_aligned));
+                 cuda_err_chk(advise_gpu_memory(d_edges,
                                                 edge_size_4k_aligned,
                                                 cudaMemAdviseSetAccessedBy,
                                                 settings.cudaDevice));
                  high_resolution_clock::time_point ft1 = high_resolution_clock::now();
                        
-                 if (fread(edgeList_d, sizeof(uint64_t), edge_count_4k_aligned, file_temp) != edge_count + 2) {
+                 if (fread(d_edges, sizeof(uint64_t), edge_count_4k_aligned, file_temp) != edge_count + 2) {
                      printf("edge file fread failed\n");
                      exit(1);
                  }   
@@ -1843,38 +1843,38 @@ int main(int argc, char *argv[]) {
          uint64_t n_tiles = edge_size / tile_size +
                             (edge_size % tile_size != 0);
          // Initialize values
-         cuda_err_chk(cudaMemcpy(vertexList_d, vertexList_h, vertex_size, cudaMemcpyHostToDevice));
+         cuda_err_chk(cudaMemcpy(d_vertex_offsets, h_vertex_offsets, vertex_size, cudaMemcpyHostToDevice));
 
          if (mem == GPUMEM){
-             cuda_err_chk(cudaMemcpy(edgeList_d, edgeList_h, edge_size, cudaMemcpyHostToDevice));
+             cuda_err_chk(cudaMemcpy(d_edges, h_edges, edge_size, cudaMemcpyHostToDevice));
          }
     
 
          switch (type) {
              case BASELINE:
              case BASELINE_PC:
-                 numblocks = ((vertex_count + numthreads) / numthreads);
+                 block_count = ((vertex_count + threads_per_block) / threads_per_block);
                  break;
              case COALESCE:
              case COALESCE_HASH:
              case COALESCE_PC:
              case COALESCE_PTR_PC:
              case COALESCE_HASH_PTR_PC:
-                 numblocks = ((vertex_count * WARP_SIZE + numthreads) / numthreads);
+                 block_count = ((vertex_count * WARP_SIZE + threads_per_block) / threads_per_block);
                  break;
              case COALESCE_CHUNK:
              case COALESCE_CHUNK_PC:
-                 numblocks = ((vertex_count * (WARP_SIZE / CHUNK_SIZE) + numthreads) / numthreads);
+                 block_count = ((vertex_count * (WARP_SIZE / CHUNK_SIZE) + threads_per_block) / threads_per_block);
                  break;
              case COALESCE_COARSE:
              case COALESCE_HASH_COARSE:
              case COALESCE_COARSE_PTR_PC:
              case COALESCE_HASH_COARSE_PTR_PC:
-                   numblocks = ((vertex_count * (WARP_SIZE / settings.coarse) + numthreads) / numthreads);
+                   block_count = ((vertex_count * (WARP_SIZE / settings.coarse) + threads_per_block) / threads_per_block);
                    break;
              case COALESCE_HASH_HALF:
              case COALESCE_HASH_HALF_PTR_PC:
-                   numblocks = ((vertex_count * (WARP_SIZE / 2) + numthreads) / numthreads);
+                   block_count = ((vertex_count * (WARP_SIZE / 2) + threads_per_block) / threads_per_block);
                    break;
 
              case FRONTIER_BASELINE:
@@ -1887,7 +1887,7 @@ int main(int argc, char *argv[]) {
             
              case OPTIMIZED:
              case OPTIMIZED_PC:
-                  numblocks = (n_tiles*WARP_SIZE+numthreads)/numthreads;
+                  block_count = (n_tiles*WARP_SIZE+threads_per_block)/threads_per_block;
                   break; 
              default:
                  fprintf(stderr, "Invalid type\n");
@@ -1896,13 +1896,13 @@ int main(int argc, char *argv[]) {
          }
     
          //TODO : FIX THIS. 
-         dim3 blockDim(BLOCK_NUM, (numblocks+BLOCK_NUM)/BLOCK_NUM);
+         dim3 blockDim(BLOCK_NUM, (block_count+BLOCK_NUM)/BLOCK_NUM);
 
-         avg_milliseconds = 0.0f;
+         avg_traversal_time_ms = 0.0f;
 
 
          if (is_page_cache_impl(type)) {
-                printf("page size: %d, pc_entries: %llu tile_size:%llu\n", pc_page_size, pc_pages, tile_size);
+                printf("page size: %d, pc_entries: %llu tile_size:%llu\n", page_size, cache_page_count, tile_size);
                 fflush(stdout);
          }
 
@@ -1926,13 +1926,13 @@ int main(int argc, char *argv[]) {
          printf("Initialization done.\n");
          fflush(stdout);
          
-         page_cache_t* h_pc = nullptr;
-         range_t<uint64_t>* h_range = nullptr;
+         page_cache_t* page_cache = nullptr;
+         range_t<uint64_t>* edge_range = nullptr;
          std::vector<range_t<uint64_t>*> vec_range(1);
-         array_t<uint64_t>* h_array = nullptr;
-         uint32_t* curr_frontier_d = nullptr;
-         uint32_t* next_frontier_d = nullptr;
-         AsyncPageCacheStats* async_stats_d = nullptr;
+         array_t<uint64_t>* edge_array = nullptr;
+         uint32_t* d_current_frontier = nullptr;
+         uint32_t* d_next_frontier = nullptr;
+         AsyncStats* d_async_stats = nullptr;
          
          if (is_page_cache_impl(type)) {
             if (settings.ofileoffset >
@@ -1941,17 +1941,17 @@ int main(int argc, char *argv[]) {
             }
             const uint64_t edge_payload_offset =
                 settings.ofileoffset + 2 * sizeof(uint64_t);
-            const uint64_t backing_page = edge_payload_offset / pc_page_size;
+            const uint64_t backing_page = edge_payload_offset / page_size;
             const uint64_t page_start_offset =
-                edge_payload_offset % pc_page_size;
+                edge_payload_offset % page_size;
             const uint64_t graph_pages =
-                (page_start_offset + edge_payload_size + pc_page_size - 1) /
-                pc_page_size;
+                (page_start_offset + edge_payload_size + page_size - 1) /
+                page_size;
 
 #ifdef BAM_ENABLE_NVMF_REMOTE
             if (settings.remoteTrid != nullptr) {
                 remote_opts = make_remote_service_opts(
-                    settings, static_cast<uint32_t>(pc_page_size));
+                    settings, static_cast<uint32_t>(page_size));
                 remote_service.reset(new PageCacheRemoteService());
                 remote_service->initialize(remote_opts);
                 const auto& ns_info = remote_service->namespace_info();
@@ -1963,8 +1963,8 @@ int main(int argc, char *argv[]) {
                     1,
                     ns_info.num_sectors
                 };
-                h_pc = new page_cache_t(pc_page_size,
-                                        pc_pages,
+                page_cache = new page_cache_t(page_size,
+                                        cache_page_count,
                                         settings.cudaDevice,
                                         (uint64_t)64,
                                         remote_cache_config);
@@ -1978,31 +1978,31 @@ int main(int argc, char *argv[]) {
                 if (ctrls.empty()) {
                     throw error("local page-cache BFS requires at least one controller");
                 }
-                h_pc = new page_cache_t(pc_page_size,
-                                        pc_pages,
+                page_cache = new page_cache_t(page_size,
+                                        cache_page_count,
                                         settings.cudaDevice,
                                         ctrls[0][0],
                                         (uint64_t)64,
                                         ctrls,
                                         settings.remoteWorkerCount);
             }
-            h_range = new range_t<uint64_t>((uint64_t)0,
+            edge_range = new range_t<uint64_t>((uint64_t)0,
                                             (uint64_t)edge_count,
                                             backing_page,
                                             graph_pages,
                                             page_start_offset,
-                                            (uint64_t)pc_page_size,
-                                            h_pc,
+                                            (uint64_t)page_size,
+                                            page_cache,
                                             settings.cudaDevice);
-            vec_range[0] = h_range; 
-            h_array = new array_t<uint64_t>(edge_count,
+            vec_range[0] = edge_range;
+            edge_array = new array_t<uint64_t>(edge_count,
                                             edge_payload_offset,
                                             vec_range,
                                             settings.cudaDevice);
 #ifdef BAM_ENABLE_NVMF_REMOTE
             if (remote_service) {
-                remote_service->attach_page_cache(h_pc);
-                sync_range_cache_view(h_range, h_array);
+                remote_service->attach_page_cache(page_cache);
+                sync_range_cache_view(edge_range, edge_array);
                 remote_service->start();
                 const auto& ns_info = remote_service->namespace_info();
                 std::cout << "backend=remote mode=gpu_direct"
@@ -2030,25 +2030,25 @@ int main(int argc, char *argv[]) {
             fflush(stdout);
          }
          if (is_frontier_impl(type)) {
-             cuda_err_chk(cudaMalloc((void**)&curr_frontier_d,  vertex_count * sizeof(uint32_t)));
-             cuda_err_chk(cudaMalloc((void**)&next_frontier_d,  vertex_count * sizeof(uint32_t)));
+             cuda_err_chk(cudaMalloc((void**)&d_current_frontier,  vertex_count * sizeof(uint32_t)));
+             cuda_err_chk(cudaMalloc((void**)&d_next_frontier,  vertex_count * sizeof(uint32_t)));
          }
          if (type == FRONTIER_WINDOW_PC) {
-             cuda_err_chk(cudaMalloc(&async_stats_d,
-                                     sizeof(AsyncPageCacheStats)));
+             cuda_err_chk(cudaMalloc(&d_async_stats,
+                                     sizeof(AsyncStats)));
              std::cout << "frontier_window_config: mode="
                        << (settings.executionMode == FRONTIER_WINDOW_SYNC ?
                            "sync" : "async")
                        << " window="
                        << (settings.executionMode == FRONTIER_WINDOW_SYNC ?
                            1 : settings.asyncPageCacheWindow)
-                       << " block_threads=" << numthreads
+                       << " block_threads=" << threads_per_block
                        << " configured_worker_warps="
                        << settings.frontierWorkerWarps
                        << std::endl;
          } else if (type == FRONTIER_COALESCE_PTR_PC) {
              std::cout << "frontier_window_config: mode=legacy_bam_ptr"
-                       << " block_threads=" << numthreads << std::endl;
+                       << " block_threads=" << threads_per_block << std::endl;
          }
          const double backend_init_ms = duration<double, std::milli>(
              high_resolution_clock::now() - backend_init_start).count();
@@ -2073,21 +2073,21 @@ int main(int argc, char *argv[]) {
             cuda_err_chk(cudaMalloc((void**)&winnerList_d,   (n_tiles)* sizeof(unsigned long long int)));
             cuda_err_chk(cudaMemset(winnerList_d, UINT64MAX, (n_tiles)* sizeof(unsigned long long int)));
             //printf("UNIT64MAX is: %llu\n", UINT64MAX);
-            //uint64_t nblocks = (n_tiles+numthreads)/numthreads;
+            //uint64_t nblocks = (n_tiles+threads_per_block)/threads_per_block;
             //dim3 verifyBlockDim(nblocks); 
-            //kernel_verify<<<verifyBlockDim,numthreads>>>(n_tiles,winnerList_d, UINT64MAX, 1);
+            //kernel_verify<<<verifyBlockDim,threads_per_block>>>(n_tiles,winnerList_d, UINT64MAX, 1);
 
             // cuda_err_chk(cudaDeviceSynchronize());
             //num_elems_in_cl  = 6;
             printf("Allocating %f MB for FirstVertexList with n_tiles: %llu numelemspercl: %llu\n", ((double)n_tiles*sizeof(uint64_t)/(1024*1024)), n_tiles, num_elems_in_cl);
             cuda_err_chk(cudaMalloc((void**)&firstVertexList_d, n_tiles * sizeof(uint64_t)));
 
-            uint64_t nblocks_step1 = (vertex_count+1+numthreads)/numthreads; 
-            uint64_t nblocks_step2 = (n_tiles+numthreads)/numthreads; 
-            printf("Launching step1 in generation of FirstVertexList: numblocks: %llu numthreads: %llu\n", nblocks_step1, numthreads);
+            uint64_t nblocks_step1 = (vertex_count+1+threads_per_block)/threads_per_block;
+            uint64_t nblocks_step2 = (n_tiles+threads_per_block)/threads_per_block;
+            printf("Launching step1 in generation of FirstVertexList: numblocks: %llu numthreads: %llu\n", nblocks_step1, threads_per_block);
             dim3 step1blockdim(nblocks_step1);
             dim3 step2blockdim(nblocks_step2);
-            kernel_first_vertex_step1<<<step1blockdim,numthreads>>>(vertex_count+1, vertexList_d, num_elems_in_cl, winnerList_d);
+            kernel_first_vertex_step1<<<step1blockdim,threads_per_block>>>(vertex_count+1, d_vertex_offsets, num_elems_in_cl, winnerList_d);
             //uint64_t *winnerList_h; 
             //uint64_t copysize = (n_tiles) * sizeof(unsigned long long int);
             //winnerList_h = (uint64_t*)malloc(copysize);
@@ -2097,7 +2097,7 @@ int main(int argc, char *argv[]) {
             //      printf("i: %llu, winner: %llu\n",i, winnerList_h[i]);
             //}
             //printf("\n");
-            kernel_first_vertex_step2<<<step2blockdim,numthreads>>>(n_tiles, vertexList_d, winnerList_d, num_elems_in_cl, firstVertexList_d);
+            kernel_first_vertex_step2<<<step2blockdim,threads_per_block>>>(n_tiles, d_vertex_offsets, winnerList_d, num_elems_in_cl, firstVertexList_d);
             
             //uint64_t *firstVertexList_h; 
             //uint64_t copysize2 = n_tiles * sizeof(unsigned long long int);
@@ -2107,9 +2107,9 @@ int main(int argc, char *argv[]) {
             //for(uint64_t i=0; i< n_tiles; i++){
             //    printf("%llu\n", firstVertexList_h[i]);
             //}
-            uint64_t nblocks = (n_tiles+numthreads)/numthreads;
+            uint64_t nblocks = (n_tiles+threads_per_block)/threads_per_block;
             //dim3 verifyBlockDim(nblocks); 
-            //kernel_verify<<<verifyBlockDim,numthreads>>>(n_tiles, (unsigned long long int*) firstVertexList_d, UINT64MAX, 2);
+            //kernel_verify<<<verifyBlockDim,threads_per_block>>>(n_tiles, (unsigned long long int*) firstVertexList_d, UINT64MAX, 2);
             
             cuda_err_chk(cudaDeviceSynchronize());
             cuda_err_chk(cudaFree(winnerList_d));
@@ -2128,26 +2128,26 @@ int main(int argc, char *argv[]) {
 
          // Set root
          for (int i = 0; i < total_run; i++) {
-             if (src >= vertex_count) {
+             if (source_vertex >= vertex_count) {
                  throw error("BFS source vertex is outside the graph");
              }
              zero = 0;
-             cuda_err_chk(cudaMemset(label_d, 0xFF, vertex_count * sizeof(uint32_t)));
-             cuda_err_chk(cudaMemcpy(&label_d[src], &zero, sizeof(uint32_t), cudaMemcpyHostToDevice));
+             cuda_err_chk(cudaMemset(d_labels, 0xFF, vertex_count * sizeof(uint32_t)));
+             cuda_err_chk(cudaMemcpy(&d_labels[source_vertex], &zero, sizeof(uint32_t), cudaMemcpyHostToDevice));
              if (is_frontier_impl(type)) {
-                 cuda_err_chk(cudaMemcpy(curr_frontier_d, &src, sizeof(uint32_t), cudaMemcpyHostToDevice));
+                 cuda_err_chk(cudaMemcpy(d_current_frontier, &source_vertex, sizeof(uint32_t), cudaMemcpyHostToDevice));
              }
 
              level = 0;
              iter = 0;
 
              if (is_page_cache_impl(type)) {
-                 h_array->reset_stats();
+                 edge_array->reset_stats();
              }
-             if (async_stats_d != nullptr) {
-                 cuda_err_chk(cudaMemset(async_stats_d,
+             if (d_async_stats != nullptr) {
+                 cuda_err_chk(cudaMemset(d_async_stats,
                                          0,
-                                         sizeof(AsyncPageCacheStats)));
+                                         sizeof(AsyncStats)));
              }
              cuda_err_chk(cudaDeviceSynchronize());
 #ifdef BAM_ENABLE_NVMF_REMOTE
@@ -2155,49 +2155,49 @@ int main(int argc, char *argv[]) {
                  remote_service->snapshot_counts(&remote_submitted_before,
                                                   &remote_completed_before);
                  remote_debug_before =
-                     h_pc->snapshot_remote_debug_counters();
+                     page_cache->snapshot_remote_debug_counters();
              }
 #endif
 
              cuda_err_chk(cudaEventRecord(start, 0));
-   // printf("*****baseaddr: %p\n", h_pc->pdt.base_addr);
+   // printf("*****baseaddr: %p\n", page_cache->pdt.base_addr);
    //          fflush(stdout);
 
              // Run BFS
-             changed_h = 1;
+             work_count = 1;
 
              //printf("Hash Stride: %llu Coarse: %llu\n", (settings.stride), settings.coarse);
              
              do {
-                 uint64_t active = changed_h;
-                 changed_h = 0;
-                 cuda_err_chk(cudaMemcpy(changed_d, &changed_h, sizeof(uint64_t), cudaMemcpyHostToDevice));
+                 uint64_t frontier_size = work_count;
+                 work_count = 0;
+                 cuda_err_chk(cudaMemcpy(d_work_count, &work_count, sizeof(uint64_t), cudaMemcpyHostToDevice));
                  auto start = std::chrono::system_clock::now();
                  switch (type) {
                      case BASELINE:
-                         kernel_baseline<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, globalvisitedcount_d, vertexVisitCount_d);
+                         kernel_baseline<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, globalvisitedcount_d, vertexVisitCount_d);
                          break;
                      case COALESCE:
-                         kernel_coalesce<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d);
+                         kernel_coalesce<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count);
                          break;
                      case COALESCE_HASH:
                          //TODO: fix the stride 
-                         kernel_coalesce_hash<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.stride);
+                         kernel_coalesce_hash<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.stride);
                          break;
                      case COALESCE_CHUNK:
-                         kernel_coalesce_chunk<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d);
+                         kernel_coalesce_chunk<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count);
                          break;
                      case BASELINE_PC:
                          //printf("Calling Page cache enabled baseline kernel\n");
-                         kernel_baseline_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, globalvisitedcount_d, vertexVisitCount_d);
+                         kernel_baseline_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, globalvisitedcount_d, vertexVisitCount_d);
                          break;
                      case COALESCE_PC:
                          //printf("Calling Page cache enabled coalesce kernel\n");
-                         kernel_coalesce_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d);
+                         kernel_coalesce_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count);
                          break;
                      case COALESCE_PTR_PC:
                          //printf("Calling Page cache enabled coalesce kernel\n");
-                         kernel_coalesce_ptr_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d);
+                         kernel_coalesce_ptr_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count);
                          break;
                      case COALESCE_HASH_PTR_PC:
                          {
@@ -2209,140 +2209,140 @@ int main(int argc, char *argv[]) {
                             //      fflush(stdout);
                             //      stride = 768; 
                             //  }
-                             kernel_coalesce_hash_ptr_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.stride);
+                             kernel_coalesce_hash_ptr_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.stride);
                              break;
                          }
                     case COALESCE_CHUNK_PC:
                          //printf("Calling Page cache enabled coalesce chunk kernel\n");
-                         kernel_coalesce_chunk_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d);
+                         kernel_coalesce_chunk_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count);
                          break;
 
                     case COALESCE_COARSE:
                          {
-                             kernel_coalesce_coarse<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.coarse);
+                             kernel_coalesce_coarse<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.coarse);
                              break;
                          }
                     case COALESCE_HASH_COARSE:
                          {
-                            kernel_coalesce_hash_coarse<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.coarse, settings.stride);
+                            kernel_coalesce_hash_coarse<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.coarse, settings.stride);
                              break;
                          }
                     case COALESCE_COARSE_PTR_PC:
                          {
-                             kernel_coalesce_coarse_ptr_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.coarse);
+                             kernel_coalesce_coarse_ptr_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.coarse);
                              break;
                          }
                     case COALESCE_HASH_COARSE_PTR_PC:
                          {
-                             kernel_coalesce_hash_coarse_ptr_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.coarse, settings.stride);
+                             kernel_coalesce_hash_coarse_ptr_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.coarse, settings.stride);
                              break;
                          }
                     case COALESCE_HASH_HALF:
                          {
-                             kernel_coalesce_hash_half<<<blockDim, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.stride);
+                             kernel_coalesce_hash_half<<<blockDim, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.stride);
                              break;
                          }
                     case COALESCE_HASH_HALF_PTR_PC:
                          {
-                             kernel_coalesce_hash_half_ptr_pc<<<blockDim, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d, settings.stride);
+                             kernel_coalesce_hash_half_ptr_pc<<<blockDim, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count, settings.stride);
                              break;
                          }
                      case FRONTIER_BASELINE:
                           // kernel_frontier_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count,
-                          //       const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long *changed,
-                          //                          const uint32_t *curr_frontier, uint32_t *next_frontier)
-                         numblocks = ((active + numthreads) / numthreads);
-                         assert(numblocks <= 0xFFFFFFFF);
-                         kernel_frontier_baseline<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, edgeList_d, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
-                         tmp_front = curr_frontier_d;
-                         curr_frontier_d = next_frontier_d;
-                         next_frontier_d = tmp_front;
+                          //       const uint64_t *vertex_offsets, const EdgeT *edges, const uint64_t frontier_size, unsigned long long *changed,
+                          //                          const uint32_t *current_frontier, uint32_t *next_frontier)
+                         block_count = ((frontier_size + threads_per_block) / threads_per_block);
+                         assert(block_count <= 0xFFFFFFFF);
+                         kernel_frontier_baseline<<<block_count, threads_per_block>>>((unsigned int*)d_labels, (unsigned int) level, vertex_count, d_vertex_offsets, d_edges, frontier_size,(unsigned long long int*)d_work_count, d_current_frontier, d_next_frontier);
+                         tmp_front = d_current_frontier;
+                         d_current_frontier = d_next_frontier;
+                         d_next_frontier = tmp_front;
                          break;
                      case FRONTIER_COALESCE:
                          // kernel_frontier_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count,
-                         //       const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long *changed,
-                         //                          const uint32_t *curr_frontier, uint32_t *next_frontier)
-                         numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
-                         assert(numblocks <= 0xFFFFFFFF);
-                         //printf("numblocks: %llu\n", numblocks);
-                         kernel_frontier_coalesce<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, edgeList_d, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
-                         tmp_front = curr_frontier_d;
-                         curr_frontier_d = next_frontier_d;
-                         next_frontier_d = tmp_front;
+                         //       const uint64_t *vertex_offsets, const EdgeT *edges, const uint64_t frontier_size, unsigned long long *changed,
+                         //                          const uint32_t *current_frontier, uint32_t *next_frontier)
+                         block_count = ((frontier_size * WARP_SIZE + threads_per_block) / threads_per_block);
+                         assert(block_count <= 0xFFFFFFFF);
+                         //printf("block_count: %llu\n", block_count);
+                         kernel_frontier_coalesce<<<block_count, threads_per_block>>>((unsigned int*)d_labels, (unsigned int) level, vertex_count, d_vertex_offsets, d_edges, frontier_size,(unsigned long long int*)d_work_count, d_current_frontier, d_next_frontier);
+                         tmp_front = d_current_frontier;
+                         d_current_frontier = d_next_frontier;
+                         d_next_frontier = tmp_front;
                          break;
                      case FRONTIER_BASELINE_PC:
                           // kernel_frontier_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count,
-                          //       const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long *changed,
-                          //                          const uint32_t *curr_frontier, uint32_t *next_frontier)
-                         numblocks = ((active + numthreads) / numthreads);
-                         assert(numblocks <= 0xFFFFFFFF);
-                         kernel_frontier_baseline_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
-                         tmp_front = curr_frontier_d;
-                         curr_frontier_d = next_frontier_d;
-                         next_frontier_d = tmp_front;
+                          //       const uint64_t *vertex_offsets, const EdgeT *edges, const uint64_t frontier_size, unsigned long long *changed,
+                          //                          const uint32_t *current_frontier, uint32_t *next_frontier)
+                         block_count = ((frontier_size + threads_per_block) / threads_per_block);
+                         assert(block_count <= 0xFFFFFFFF);
+                         kernel_frontier_baseline_pc<<<block_count, threads_per_block>>>((unsigned int*)d_labels, (unsigned int) level, vertex_count, d_vertex_offsets, edge_array->d_array_ptr, frontier_size,(unsigned long long int*)d_work_count, d_current_frontier, d_next_frontier);
+                         tmp_front = d_current_frontier;
+                         d_current_frontier = d_next_frontier;
+                         d_next_frontier = tmp_front;
                          break;
                      case FRONTIER_COALESCE_PC:
                          // kernel_frontier_baseline(uint32_t *label, const uint32_t level, const uint64_t vertex_count,
-                         //       const uint64_t *vertexList, const EdgeT *edgeList, const uint64_t curr_frontier_size, unsigned long long *changed,
-                         //                          const uint32_t *curr_frontier, uint32_t *next_frontier)
-                         numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
-                         assert(numblocks <= 0xFFFFFFFF);
-                         //printf("numblocks: %llu\t", numblocks);
-                         kernel_frontier_coalesce_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
-                         tmp_front = curr_frontier_d;
-                         curr_frontier_d = next_frontier_d;
-                         next_frontier_d = tmp_front;
+                         //       const uint64_t *vertex_offsets, const EdgeT *edges, const uint64_t frontier_size, unsigned long long *changed,
+                         //                          const uint32_t *current_frontier, uint32_t *next_frontier)
+                         block_count = ((frontier_size * WARP_SIZE + threads_per_block) / threads_per_block);
+                         assert(block_count <= 0xFFFFFFFF);
+                         //printf("block_count: %llu\t", block_count);
+                         kernel_frontier_coalesce_pc<<<block_count, threads_per_block>>>((unsigned int*)d_labels, (unsigned int) level, vertex_count, d_vertex_offsets, edge_array->d_array_ptr, frontier_size,(unsigned long long int*)d_work_count, d_current_frontier, d_next_frontier);
+                         tmp_front = d_current_frontier;
+                         d_current_frontier = d_next_frontier;
+                         d_next_frontier = tmp_front;
                          break;
                      case FRONTIER_COALESCE_PTR_PC:
-                         numblocks = ((active * WARP_SIZE + numthreads) / numthreads);
-                         assert(numblocks <= 0xFFFFFFFF);
-                         //printf("numblocks: %llu\t", numblocks);
-                         kernel_frontier_coalesce_ptr_pc<<<numblocks, numthreads>>>((unsigned int*)label_d, (unsigned int) level, vertex_count, vertexList_d, h_array->d_array_ptr, active,(unsigned long long int*)changed_d, curr_frontier_d, next_frontier_d);
-                         tmp_front = curr_frontier_d;
-                         curr_frontier_d = next_frontier_d;
-                         next_frontier_d = tmp_front;
+                         block_count = ((frontier_size * WARP_SIZE + threads_per_block) / threads_per_block);
+                         assert(block_count <= 0xFFFFFFFF);
+                         //printf("block_count: %llu\t", block_count);
+                         kernel_frontier_coalesce_ptr_pc<<<block_count, threads_per_block>>>((unsigned int*)d_labels, (unsigned int) level, vertex_count, d_vertex_offsets, edge_array->d_array_ptr, frontier_size,(unsigned long long int*)d_work_count, d_current_frontier, d_next_frontier);
+                         tmp_front = d_current_frontier;
+                         d_current_frontier = d_next_frontier;
+                         d_next_frontier = tmp_front;
                          break;
                      case FRONTIER_WINDOW_PC:
                      {
                          const FrontierWindowMode window_mode =
                              static_cast<FrontierWindowMode>(
                                  settings.executionMode);
-                         const uint32_t window =
+                         const uint32_t window_size =
                              window_mode == FRONTIER_WINDOW_SYNC ? 1u :
                              settings.asyncPageCacheWindow;
                          const uint64_t worker_warps = std::min(
-                             active,
+                             frontier_size,
                              static_cast<uint64_t>(
                                  settings.frontierWorkerWarps));
-                         numblocks =
+                         block_count =
                              (worker_warps +
                               kFrontierWindowWarpsPerBlock - 1) /
                              kFrontierWindowWarpsPerBlock;
-                         assert(numblocks <= 0xFFFFFFFF);
-                         kernel_frontier_window_pc<<<numblocks, numthreads>>>(
-                             label_d,
+                         assert(block_count <= 0xFFFFFFFF);
+                         kernel_frontier_window<<<block_count, threads_per_block>>>(
+                             d_labels,
                              level,
                              vertex_count,
-                             vertexList_d,
-                             h_array->d_array_ptr,
-                             active,
-                             reinterpret_cast<unsigned long long*>(changed_d),
-                             curr_frontier_d,
-                             next_frontier_d,
+                             d_vertex_offsets,
+                             edge_array->d_array_ptr,
+                             frontier_size,
+                             reinterpret_cast<unsigned long long*>(d_work_count),
+                             d_current_frontier,
+                             d_next_frontier,
                              window_mode,
-                             window,
+                             window_size,
                              worker_warps,
-                             async_stats_d);
-                         tmp_front = curr_frontier_d;
-                         curr_frontier_d = next_frontier_d;
-                         next_frontier_d = tmp_front;
+                             d_async_stats);
+                         tmp_front = d_current_frontier;
+                         d_current_frontier = d_next_frontier;
+                         d_next_frontier = tmp_front;
                          break;
                      }
                      case OPTIMIZED: 
-                            kernel_optimized<<<numblocks, numthreads>>>(label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d,firstVertexList_d, num_elems_in_cl, n_tiles,settings.stride);
+                            kernel_optimized<<<block_count, threads_per_block>>>(d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count,firstVertexList_d, num_elems_in_cl, n_tiles,settings.stride);
                             break;
                      case OPTIMIZED_PC: 
-                           kernel_optimized_ptr_pc<<<numblocks, numthreads>>>(h_array->d_array_ptr, label_d, level, vertex_count, vertexList_d, edgeList_d, changed_d,firstVertexList_d, num_elems_in_cl, n_tiles, settings.stride, iter);
+                           kernel_optimized_ptr_pc<<<block_count, threads_per_block>>>(edge_array->d_array_ptr, d_labels, level, vertex_count, d_vertex_offsets, d_edges, d_work_count,firstVertexList_d, num_elems_in_cl, n_tiles, settings.stride, iter);
                            break;
                      default:
                          fprintf(stderr, "Invalid type\n");
@@ -2353,65 +2353,65 @@ int main(int argc, char *argv[]) {
                  iter++;
                  level++;
 
-                 cuda_err_chk(cudaMemcpy(&changed_h, changed_d, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                 cuda_err_chk(cudaMemcpy(&work_count, d_work_count, sizeof(uint64_t), cudaMemcpyDeviceToHost));
                  //auto end = std::chrono::system_clock::now();
                  //if(mem == BAFS_DIRECT) {
-                 //     h_array->print_reset_stats();
+                 //     edge_array->print_reset_stats();
 
                  // }
                  //auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
                  //std::cout << "Iter "<< iter << " Time: " << elapsed.count() << " ms" << std::endl;
 
                  //break;
-             } while(changed_h);
+             } while(work_count);
 
              cuda_err_chk(cudaEventRecord(end, 0));
              cuda_err_chk(cudaEventSynchronize(end));
-             cuda_err_chk(cudaEventElapsedTime(&milliseconds, start, end));
+             cuda_err_chk(cudaEventElapsedTime(&traversal_time_ms, start, end));
              std::vector<uint32_t> gpu_labels(vertex_count);
-             cuda_err_chk(cudaMemcpy(gpu_labels.data(), label_d,
+             cuda_err_chk(cudaMemcpy(gpu_labels.data(), d_labels,
                                      vertex_count * sizeof(uint32_t),
                                      cudaMemcpyDeviceToHost));
              uint64_t traversed_edges = 0;
              uint64_t reached_vertices = 0;
              for (uint64_t vertex = 0; vertex < vertex_count; ++vertex) {
-                 if (gpu_labels[vertex] != MYINFINITY) {
+                 if (gpu_labels[vertex] != UNVISITED) {
                      ++reached_vertices;
-                     traversed_edges += vertexList_h[vertex + 1] -
-                                        vertexList_h[vertex];
+                     traversed_edges += h_vertex_offsets[vertex + 1] -
+                                        h_vertex_offsets[vertex];
                  }
              }
-             const double traversal_seconds = milliseconds / 1000.0;
+             const double traversal_seconds = traversal_time_ms / 1000.0;
              const double teps = traversal_seconds == 0.0 ? 0.0 :
                  static_cast<double>(traversed_edges) / traversal_seconds;
              RangeStats range_stats = {};
              double cache_hit_ratio = 0.0;
              if (is_page_cache_impl(type)) {
-                 range_stats = h_array->snapshot_stats();
+                 range_stats = edge_array->snapshot_stats();
                  if (range_stats.logical_accesses != 0) {
                      cache_hit_ratio =
                          static_cast<double>(range_stats.hit_accesses) /
                          static_cast<double>(range_stats.logical_accesses);
                  }
              }
-             AsyncPageCacheStats async_stats = {};
-             if (async_stats_d != nullptr) {
-                 cuda_err_chk(cudaMemcpy(&async_stats, async_stats_d,
+             AsyncStats async_stats = {};
+             if (d_async_stats != nullptr) {
+                 cuda_err_chk(cudaMemcpy(&async_stats, d_async_stats,
                                          sizeof(async_stats),
                                          cudaMemcpyDeviceToHost));
              }
 
              if (settings.verify) {
                  std::vector<uint64_t> host_offsets(
-                     vertexList_h, vertexList_h + vertex_count + 1);
+                     h_vertex_offsets, h_vertex_offsets + vertex_count + 1);
                  if (mem == UVM_DIRECT) {
                      for (uint64_t& offset : host_offsets) {
                          offset -= 2;
                      }
                  }
                  const std::vector<uint32_t> cpu_labels =
-                     cpu_bfs_labels(host_offsets, verification_edges,
-                                    static_cast<uint32_t>(src));
+                     cpu_bfs(host_offsets, verification_edges,
+                                    static_cast<uint32_t>(source_vertex));
                  const bool verification_passed = cpu_labels == gpu_labels;
                  std::cout << "correctness="
                            << (verification_passed ? "PASS" : "FAIL")
@@ -2433,7 +2433,7 @@ int main(int argc, char *argv[]) {
                  remote_service->snapshot_counts(&remote_submitted_after,
                                                   &remote_completed_after);
                  remote_debug_after =
-                     h_pc->snapshot_remote_debug_counters();
+                     page_cache->snapshot_remote_debug_counters();
                  remote_page_reads = remote_debug_after.issue_count -
                                      remote_debug_before.issue_count;
                  uint64_t completed_reads = 0;
@@ -2442,7 +2442,7 @@ int main(int argc, char *argv[]) {
                      completed_reads += remote_completed_after[worker] -
                                         remote_completed_before[worker];
                  }
-                 remote_payload_bytes = completed_reads * pc_page_size;
+                 remote_payload_bytes = completed_reads * page_size;
                  remote_try_finish_pending =
                      remote_debug_after.try_finish_pending_count -
                      remote_debug_before.try_finish_pending_count;
@@ -2481,7 +2481,7 @@ int main(int argc, char *argv[]) {
                        << " configured_worker_warps="
                        << (type == FRONTIER_WINDOW_PC ?
                            settings.frontierWorkerWarps : 0)
-                       << " traversal_time_ms=" << milliseconds
+                       << " traversal_time_ms=" << traversal_time_ms
                        << " teps=" << teps
                        << " traversed_edges=" << traversed_edges
                        << " reached_vertices=" << reached_vertices
@@ -2502,36 +2502,36 @@ int main(int argc, char *argv[]) {
                        << " cache_hits=" << range_stats.hit_accesses
                        << " cache_misses=" << range_stats.miss_accesses
                        << " cache_hit_ratio=" << cache_hit_ratio
-                       << " async_submitted=" << async_stats.submitted
+                       << " async_submitted=" << async_stats.submitted_reads
                        << " eviction_writebacks="
                        << async_stats.eviction_writebacks
-                       << " suspend_count=" << async_stats.suspended
-                       << " resume_count=" << async_stats.resumed
-                       << " retry_count=" << async_stats.retries
+                       << " suspend_count=" << async_stats.suspend_count
+                       << " resume_count=" << async_stats.resume_count
+                       << " retry_count=" << async_stats.retry_count
                        << " duplicate_miss_joined="
                        << async_stats.duplicate_miss_joined
                        << " ready_while_pending="
                        << async_stats.ready_while_pending
                        << " max_pending_per_warp="
                        << async_stats.max_pending_per_warp
-                       << " async_errors=" << async_stats.errors
+                       << " async_errors=" << async_stats.error_count
                        << std::endl;
              if(iter > 1){
                  printf("run %*d: ", 3, i);
-                 printf("src %*u, ", 10, src);
+                 printf("src %*u, ", 10, source_vertex);
                  printf("iteration %*u, ", 3, iter);
-                 printf("time %*f ms\n", 12, milliseconds);
+                 printf("time %*f ms\n", 12, traversal_time_ms);
                  fflush(stdout);
-                 avg_milliseconds += (double)milliseconds;
+                 avg_traversal_time_ms += (double)traversal_time_ms;
 				 num_run++; 
 			 }
 			 else {
-                 avg_milliseconds += 0;
+                 avg_traversal_time_ms += 0;
 			 }
             
-             if(settings.src == 0)
-                   src += vertex_count / total_run;
-             printf("\nBFS-%d Graph:%s \t Impl: %d \t SSD: %d \t CL: %d \t Cache: %llu \t Stride: %llu \t Coarse: %d \t AvgTime %f ms\n", i, filename.c_str(), type, settings.n_ctrls, settings.pageSize, settings.maxPageCacheSize, settings.stride, settings.coarse, milliseconds);
+             if(settings.source_vertex == 0)
+                   source_vertex += vertex_count / total_run;
+             printf("\nBFS-%d Graph:%s \t Impl: %d \t SSD: %d \t CL: %d \t Cache: %llu \t Stride: %llu \t Coarse: %d \t AvgTime %f ms\n", i, filename.c_str(), type, settings.n_ctrls, settings.pageSize, settings.maxPageCacheSize, settings.stride, settings.coarse, traversal_time_ms);
          }
          
 #ifdef BAM_ENABLE_NVMF_REMOTE
@@ -2543,30 +2543,30 @@ int main(int argc, char *argv[]) {
              }
          }
 #endif
-         free(vertexList_h);
+         free(h_vertex_offsets);
          if (is_page_cache_impl(type)) {
-            delete h_array;
-            delete h_range;
-            delete h_pc;
+            delete edge_array;
+            delete edge_range;
+            delete page_cache;
          }
-         if (async_stats_d != nullptr)
-             cuda_err_chk(cudaFree(async_stats_d));
-         if (curr_frontier_d != nullptr)
-             cuda_err_chk(cudaFree(curr_frontier_d));
-         if (next_frontier_d != nullptr)
-             cuda_err_chk(cudaFree(next_frontier_d));
-         if (edgeList_h)
-             free(edgeList_h);
-         cuda_err_chk(cudaFree(vertexList_d));
-         cuda_err_chk(cudaFree(label_d));
-         cuda_err_chk(cudaFree(changed_d));
+         if (d_async_stats != nullptr)
+             cuda_err_chk(cudaFree(d_async_stats));
+         if (d_current_frontier != nullptr)
+             cuda_err_chk(cudaFree(d_current_frontier));
+         if (d_next_frontier != nullptr)
+             cuda_err_chk(cudaFree(d_next_frontier));
+         if (h_edges)
+             free(h_edges);
+         cuda_err_chk(cudaFree(d_vertex_offsets));
+         cuda_err_chk(cudaFree(d_labels));
+         cuda_err_chk(cudaFree(d_work_count));
 
          cuda_err_chk(cudaFree(globalvisitedcount_d));
          cuda_err_chk(cudaFree(vertexVisitCount_d));
          vertexVisitCount_h.clear();
 
-         if (edgeList_d)
-             cuda_err_chk(cudaFree(edgeList_d));
+         if (d_edges)
+             cuda_err_chk(cudaFree(d_edges));
          
          for (Controller* controller : ctrls)
              delete controller;

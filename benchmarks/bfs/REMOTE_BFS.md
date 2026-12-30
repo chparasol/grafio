@@ -1,7 +1,7 @@
 # Remote BFS page-window benchmark
 
 The remote BFS modes keep the existing level-synchronous traversal. The new
-sync and async modes use the same `kernel_frontier_window_pc`, fixed 128-thread
+sync and async modes use the same `kernel_frontier_window`, fixed 128-thread
 blocks, fixed worker-warp budget, frontier assignment, page-level API, and
 neighbor expansion. Sync uses a one-task window and polls a PENDING page in
 place. Async uses a fixed multi-task window (8 by default), so a warp can scan

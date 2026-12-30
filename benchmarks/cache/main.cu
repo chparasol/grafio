@@ -213,14 +213,14 @@ void sequential_access_warp(array_d_t<T>* dr, uint64_t total_page_reads, unsigne
 
 }
 
-struct CacheAccessTaskPayload {
+struct CacheTask {
     uint64_t request_id;
     uint64_t logical_page;
 };
 
 /*
  * Each warp owns a small continuation window.  A task that misses retains a
- * PageCacheReadToken in shared memory; the warp then advances other tasks and
+ * PageRequest in shared memory; the warp then advances other tasks and
  * resumes the suspended task only after the page-cache API reports READY.
  * Write tasks dirty the page only after every lane has published its stores.
  */
@@ -237,9 +237,9 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                                 uint32_t random_access,
                                 uint32_t access_type,
                                 uint32_t window,
-                                AsyncPageCacheStats* stats) {
+                                AsyncStats* stats) {
     constexpr uint32_t kWarpsPerBlock = 2;
-    __shared__ AsyncPageCacheTask<CacheAccessTaskPayload>
+    __shared__ AsyncTask<CacheTask>
         tasks[kWarpsPerBlock][kMaxAsyncPageCacheWindow];
     __shared__ uint64_t next_request[kWarpsPerBlock];
     __shared__ int selected_task[kWarpsPerBlock];
@@ -278,97 +278,97 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
             bool any_active = false;
 
             for (uint32_t slot = 0; slot < window; ++slot) {
-                AsyncPageCacheTask<CacheAccessTaskPayload>* task =
+                AsyncTask<CacheTask>* task =
                     &tasks[local_warp][slot];
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY &&
+                if (task->state == TaskState::Empty &&
                     next_request[local_warp] < total_page_reads) {
-                    task->payload.request_id = next_request[local_warp];
+                    task->data.request_id = next_request[local_warp];
                     next_request[local_warp] += n_warps;
-                    task->payload.logical_page = random_access != 0 ?
-                        assignment[task->payload.request_id] :
-                        task->payload.request_id % n_data_pages;
-                    task->state = ASYNC_PAGE_CACHE_TASK_WAITING;
+                    task->data.logical_page = random_access != 0 ?
+                        assignment[task->data.request_id] :
+                        task->data.request_id % n_data_pages;
+                    task->state = TaskState::Waiting;
                     task->suspended = 0;
                     task->submission_counted = 0;
                     task->eviction_counted = 0;
                     task->follower_counted = 0;
-                    task->token = {};
+                    task->page_request = {};
                 }
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_EMPTY) {
+                if (task->state == TaskState::Empty) {
                     continue;
                 }
                 any_active = true;
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_WAITING) {
+                if (task->state == TaskState::Waiting) {
                     uint32_t cache_slot = 0;
                     PageCacheReadStatus status;
 
-                    if (task->token.pin_held) {
+                    if (task->page_request.pin_held) {
                         status = range->poll_page_read_async(
-                            &task->token, 8, &cache_slot);
+                            &task->page_request, 8, &cache_slot);
                     } else {
                         status = range->try_acquire_page_async(
-                            task->payload.logical_page,
+                            task->data.logical_page,
                             (uint32_t)(warp_id + slot),
                             (uint32_t)elements_per_page,
                             (uint32_t)(elements_per_page < 32 ?
                                 elements_per_page : 32),
                             access_type != 0,
-                            &task->token,
+                            &task->page_request,
                             &cache_slot);
                     }
 
                     if (!task->eviction_counted &&
-                        task->token.phase ==
+                        task->page_request.phase ==
                             PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT) {
                         atomicAdd(&stats->eviction_writebacks, 1ULL);
                         task->eviction_counted = 1;
                     }
 
                     if (!task->submission_counted &&
-                        task->token.phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
-                        atomicAdd(&stats->submitted, 1ULL);
+                        task->page_request.phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
+                        atomicAdd(&stats->submitted_reads, 1ULL);
                         task->submission_counted = 1;
                     }
                     if (!task->follower_counted &&
-                        task->token.phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
+                        task->page_request.phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
                         atomicAdd(&stats->duplicate_miss_joined, 1ULL);
                         task->follower_counted = 1;
                     }
 
                     if (status == PAGE_CACHE_READ_READY) {
-                        task->state = ASYNC_PAGE_CACHE_TASK_READY;
+                        task->state = TaskState::Ready;
                         if (task->suspended) {
-                            atomicAdd(&stats->resumed, 1ULL);
+                            atomicAdd(&stats->resume_count, 1ULL);
                         }
                     } else if (status == PAGE_CACHE_READ_PENDING ||
                                status == PAGE_CACHE_READ_RETRY) {
                         if (!task->suspended) {
                             task->suspended = 1;
-                            atomicAdd(&stats->suspended, 1ULL);
+                            atomicAdd(&stats->suspend_count, 1ULL);
                         }
                         if (status == PAGE_CACHE_READ_RETRY) {
-                            atomicAdd(&stats->retries, 1ULL);
+                            atomicAdd(&stats->retry_count, 1ULL);
                         }
                         pending++;
                     } else {
-                        atomicAdd(&stats->errors, 1ULL);
+                        atomicAdd(&stats->error_count, 1ULL);
                         page_cache_remote_fail(
                             "asynchronous page-cache access failed",
-                            task->token.request.remote_queue,
-                            task->token.request.opcode,
-                            range->get_backing_page(task->payload.logical_page) *
+                            task->page_request.request.remote_queue,
+                            task->page_request.request.opcode,
+                            range->get_backing_page(task->data.logical_page) *
                                 range->cache.n_blocks_per_page,
                             range->cache.n_blocks_per_page,
-                            task->token.cache_slot,
-                            task->token.error != 0 ? task->token.error : -EIO);
+                            task->page_request.cache_slot,
+                            task->page_request.error != 0 ? task->page_request.error : -EIO);
                     }
 
                 }
 
-                if (task->state == ASYNC_PAGE_CACHE_TASK_READY && selected < 0) {
+                if (task->state == TaskState::Ready && selected < 0) {
                     selected = (int)slot;
                 }
             }
@@ -386,10 +386,10 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
 
         const int selected = selected_task[local_warp];
         if (selected >= 0) {
-            AsyncPageCacheTask<CacheAccessTaskPayload>* task =
+            AsyncTask<CacheTask>* task =
                 &tasks[local_warp][selected];
             T* page_data = reinterpret_cast<T*>(
-                range->get_cache_page_addr(task->token.cache_slot));
+                range->get_cache_page_addr(task->page_request.cache_slot));
             for (uint64_t element = lane;
                  element < elements_per_page;
                  element += 32) {
@@ -397,14 +397,14 @@ void async_page_cache_access_warp(array_d_t<T>* dr,
                     local_sum += page_data[element];
                 } else {
                     const T write_value = static_cast<T>(
-                        task->payload.logical_page * elements_per_page + element);
+                        task->data.logical_page * elements_per_page + element);
                     page_data[element] = write_value;
                     local_sum += write_value;
                 }
             }
             __syncwarp();
             if (lane == 0) {
-                range->release_page_async(&task->token);
+                range->release_page_async(&task->page_request);
                 reset_async_page_cache_task(task);
             }
         } else if (keep_running[local_warp] != 0) {
@@ -630,10 +630,10 @@ int main(int argc, char** argv) {
         unsigned long long* d_req_count;
         cuda_err_chk(cudaMalloc(&d_req_count, sizeof(unsigned long long)));
         cuda_err_chk(cudaMemset(d_req_count, 0, sizeof(unsigned long long)));
-        AsyncPageCacheStats* d_async_stats = nullptr;
+        AsyncStats* d_async_stats = nullptr;
         if (settings.asyncPageCacheWindow != 0) {
-            cuda_err_chk(cudaMalloc(&d_async_stats, sizeof(AsyncPageCacheStats)));
-            cuda_err_chk(cudaMemset(d_async_stats, 0, sizeof(AsyncPageCacheStats)));
+            cuda_err_chk(cudaMalloc(&d_async_stats, sizeof(AsyncStats)));
+            cuda_err_chk(cudaMemset(d_async_stats, 0, sizeof(AsyncStats)));
         }
         uint64_t* d_assignment = nullptr;
         if (settings.random) {
@@ -727,7 +727,7 @@ int main(int argc, char** argv) {
         cuda_err_chk(cudaDeviceSynchronize());
 
         unsigned long long checksum = 0;
-        AsyncPageCacheStats async_stats = {};
+        AsyncStats async_stats = {};
         cuda_err_chk(cudaMemcpy(&checksum,
                                 d_req_count,
                                 sizeof(checksum),
@@ -774,19 +774,19 @@ int main(int argc, char** argv) {
                   << std::endl;
         std::cout << "checksum=" << checksum << std::endl;
         if (d_async_stats != nullptr) {
-            std::cout << "async_page_cache submitted=" << async_stats.submitted
+            std::cout << "async_page_cache submitted=" << async_stats.submitted_reads
                       << " eviction_writebacks="
                       << async_stats.eviction_writebacks
-                      << " suspended=" << async_stats.suspended
-                      << " resumed=" << async_stats.resumed
-                      << " retries=" << async_stats.retries
+                      << " suspended=" << async_stats.suspend_count
+                      << " resumed=" << async_stats.resume_count
+                      << " retries=" << async_stats.retry_count
                       << " duplicate_miss_joined="
                       << async_stats.duplicate_miss_joined
                       << " ready_while_pending="
                       << async_stats.ready_while_pending
                       << " max_pending_per_warp="
                       << async_stats.max_pending_per_warp
-                      << " errors=" << async_stats.errors
+                      << " errors=" << async_stats.error_count
                       << std::endl;
         }
 

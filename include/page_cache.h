@@ -662,11 +662,11 @@ enum PageCacheReadPhase : uint32_t {
 };
 
 /*
- * A cache-access token describes one suspended read or write operation.  The
+ * A page request describes one suspended read or write operation.  The
  * application still owns the continuation (request id, loop position and
  * intermediate values) that says where computation resumes after READY.
  */
-struct PageCacheReadToken {
+struct PageRequest {
     PageCacheRemoteRequest request;
     uint64_t logical_page;
     uint64_t range_id;
@@ -4060,7 +4060,7 @@ struct range_d_t {
                                                     const uint32_t queue,
                                                     const uint32_t logical_access_count,
                                                     const uint32_t miss_access_count,
-                                                    PageCacheReadToken* token,
+                                                    PageRequest* page_request,
                                                     uint32_t* page_out);
     __forceinline__
     __device__
@@ -4069,19 +4069,19 @@ struct range_d_t {
                                                const uint32_t logical_access_count,
                                                const uint32_t miss_access_count,
                                                const bool write,
-                                               PageCacheReadToken* token,
+                                               PageRequest* page_request,
                                                uint32_t* page_out);
     __forceinline__
     __device__
-    PageCacheReadStatus poll_page_read_async(PageCacheReadToken* token,
+    PageCacheReadStatus poll_page_read_async(PageRequest* page_request,
                                              const uint32_t progress_budget,
                                              uint32_t* page_out);
     __forceinline__
     __device__
-    void release_page_read_async(PageCacheReadToken* token) const;
+    void release_page_read_async(PageRequest* page_request) const;
     __forceinline__
     __device__
-    void release_page_async(PageCacheReadToken* token) const;
+    void release_page_async(PageRequest* page_request) const;
     __forceinline__
     __device__
     void write_done(const size_t pg, const uint32_t count) const;
@@ -4273,31 +4273,31 @@ template <typename T>
 __forceinline__
 __device__
 PageCacheReadStatus range_d_t<T>::poll_page_read_async(
-    PageCacheReadToken* token,
+    PageRequest* page_request,
     const uint32_t progress_budget,
     uint32_t* page_out) {
-    if (token == nullptr || page_out == nullptr ||
-        token->logical_page >= page_count || token->range_id != range_id ||
-        !token->pin_held) {
+    if (page_request == nullptr || page_out == nullptr ||
+        page_request->logical_page >= page_count || page_request->range_id != range_id ||
+        !page_request->pin_held) {
         return PAGE_CACHE_READ_ERROR;
     }
 
-    const uint64_t page_index = token->logical_page;
+    const uint64_t page_index = page_request->logical_page;
 
-    if (token->phase == PAGE_CACHE_READ_PHASE_EVICT_NEEDS_SUBMIT) {
+    if (page_request->phase == PAGE_CACHE_READ_PHASE_EVICT_NEEDS_SUBMIT) {
         if (!page_cache_uses_remote_ring(&cache) ||
             (cache.remote_flags & PAGE_CACHE_REMOTE_F_COOPERATIVE_BOUNCE) != 0 ||
-            token->victim_range >= cache.n_ranges) {
-            token->error = -ENOTSUP;
-            token->phase = PAGE_CACHE_READ_PHASE_ERROR;
-            if (token->victim_range < cache.n_ranges) {
-                cache.ranges[token->victim_range][token->victim_page].state.fetch_and(
+            page_request->victim_range >= cache.n_ranges) {
+            page_request->error = -ENOTSUP;
+            page_request->phase = PAGE_CACHE_READ_PHASE_ERROR;
+            if (page_request->victim_range < cache.n_ranges) {
+                cache.ranges[page_request->victim_range][page_request->victim_page].state.fetch_and(
                     DISABLE_BUSY_MASK, simt::memory_order_release);
             }
-            if (token->cache_slot_lock_held) {
-                cache.cache_pages[token->cache_slot].page_take_lock.store(
+            if (page_request->cache_slot_lock_held) {
+                cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                     UNLOCKED, simt::memory_order_release);
-                token->cache_slot_lock_held = false;
+                page_request->cache_slot_lock_held = false;
             }
             pages[page_index].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
@@ -4305,56 +4305,56 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         }
 
         const uint64_t backing_page = get_backing_page_(
-            cache.ranges_page_starts[token->victim_range],
-            token->victim_page,
+            cache.ranges_page_starts[page_request->victim_range],
+            page_request->victim_page,
             page_cache_backing_target_count(&cache),
-            cache.ranges_dists[token->victim_range]);
+            cache.ranges_dists[page_request->victim_range]);
         const int issue_rc = page_cache_remote_try_issue_request_direct(
             &cache,
-            page_cache_remote_queue(&cache, token->queue_hint),
+            page_cache_remote_queue(&cache, page_request->queue_hint),
             BAM_NVMF_OP_WRITE,
             backing_page * cache.n_blocks_per_page,
             cache.n_blocks_per_page,
-            token->cache_slot,
-            token->cache_slot,
-            &token->request);
+            page_request->cache_slot,
+            page_request->cache_slot,
+            &page_request->request);
 
         if (issue_rc == -EAGAIN || issue_rc == -EBUSY) {
             return PAGE_CACHE_READ_RETRY;
         }
         if (issue_rc != 0) {
-            token->error = issue_rc;
-            token->phase = PAGE_CACHE_READ_PHASE_ERROR;
-            cache.ranges[token->victim_range][token->victim_page].state.fetch_and(
+            page_request->error = issue_rc;
+            page_request->phase = PAGE_CACHE_READ_PHASE_ERROR;
+            cache.ranges[page_request->victim_range][page_request->victim_page].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
-            if (token->cache_slot_lock_held) {
-                cache.cache_pages[token->cache_slot].page_take_lock.store(
+            if (page_request->cache_slot_lock_held) {
+                cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                     UNLOCKED, simt::memory_order_release);
-                token->cache_slot_lock_held = false;
+                page_request->cache_slot_lock_held = false;
             }
             pages[page_index].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
             return PAGE_CACHE_READ_ERROR;
         }
 
-        token->phase = PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT;
+        page_request->phase = PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT;
         return PAGE_CACHE_READ_PENDING;
     }
 
-    if (token->phase == PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT) {
+    if (page_request->phase == PAGE_CACHE_READ_PHASE_EVICT_IN_FLIGHT) {
         GpuCompletionDesc completion = {};
         bool done = false;
 
         page_cache_remote_progress_completion_queue_with_transient_owner(
             &cache,
-            token->request.remote_queue,
+            page_request->request.remote_queue,
             progress_budget == 0 ? 1 : progress_budget,
             page_cache_remote_progress_thread_tag());
 
         const int finish_rc = page_cache_remote_try_finish_request(
             &cache,
-            token->request.remote_queue,
-            &token->request,
+            page_request->request.remote_queue,
+            &page_request->request,
             &completion,
             &done);
         if (!done && finish_rc == 0) {
@@ -4363,14 +4363,14 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         if (finish_rc != 0 || !done ||
             (completion.flags & BAM_NVMF_CPL_F_DONE) == 0 ||
             completion.bytes_done != cache.page_size) {
-            token->error = finish_rc != 0 ? finish_rc : -EIO;
-            token->phase = PAGE_CACHE_READ_PHASE_ERROR;
-            cache.ranges[token->victim_range][token->victim_page].state.fetch_and(
+            page_request->error = finish_rc != 0 ? finish_rc : -EIO;
+            page_request->phase = PAGE_CACHE_READ_PHASE_ERROR;
+            cache.ranges[page_request->victim_range][page_request->victim_page].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
-            if (token->cache_slot_lock_held) {
-                cache.cache_pages[token->cache_slot].page_take_lock.store(
+            if (page_request->cache_slot_lock_held) {
+                cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                     UNLOCKED, simt::memory_order_release);
-                token->cache_slot_lock_held = false;
+                page_request->cache_slot_lock_held = false;
             }
             pages[page_index].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
@@ -4380,25 +4380,25 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         /* The victim remains BUSY and its physical slot remains locked until
          * its writeback completion is visible.  Only then may the slot be
          * repurposed for the new page fill. */
-        cache.ranges[token->victim_range][token->victim_page].state.fetch_and(
+        cache.ranges[page_request->victim_range][page_request->victim_page].state.fetch_and(
             CNT_MASK, simt::memory_order_release);
-        cache.cache_pages[token->cache_slot].page_translation =
+        cache.cache_pages[page_request->cache_slot].page_translation =
             (page_index << cache.n_ranges_bits) | range_id;
-        token->victim_writeback_done = true;
-        token->request = {};
-        token->phase = PAGE_CACHE_READ_PHASE_NEEDS_SUBMIT;
+        page_request->victim_writeback_done = true;
+        page_request->request = {};
+        page_request->phase = PAGE_CACHE_READ_PHASE_NEEDS_SUBMIT;
         return PAGE_CACHE_READ_RETRY;
     }
 
-    if (token->phase == PAGE_CACHE_READ_PHASE_NEEDS_SUBMIT) {
+    if (page_request->phase == PAGE_CACHE_READ_PHASE_NEEDS_SUBMIT) {
         if (!page_cache_uses_remote_ring(&cache) ||
             (cache.remote_flags & PAGE_CACHE_REMOTE_F_COOPERATIVE_BOUNCE) != 0) {
-            token->error = -ENOTSUP;
-            token->phase = PAGE_CACHE_READ_PHASE_ERROR;
-            if (token->cache_slot_lock_held) {
-                cache.cache_pages[token->cache_slot].page_take_lock.store(
+            page_request->error = -ENOTSUP;
+            page_request->phase = PAGE_CACHE_READ_PHASE_ERROR;
+            if (page_request->cache_slot_lock_held) {
+                cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                     UNLOCKED, simt::memory_order_release);
-                token->cache_slot_lock_held = false;
+                page_request->cache_slot_lock_held = false;
             }
             pages[page_index].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
@@ -4408,24 +4408,24 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         const uint64_t backing_page = get_backing_page(page_index);
         const int issue_rc = page_cache_remote_try_issue_request_direct(
             &cache,
-            page_cache_remote_queue(&cache, token->queue_hint),
+            page_cache_remote_queue(&cache, page_request->queue_hint),
             BAM_NVMF_OP_READ,
             backing_page * cache.n_blocks_per_page,
             cache.n_blocks_per_page,
-            token->cache_slot,
-            token->cache_slot,
-            &token->request);
+            page_request->cache_slot,
+            page_request->cache_slot,
+            &page_request->request);
 
         if (issue_rc == -EAGAIN || issue_rc == -EBUSY) {
             return PAGE_CACHE_READ_RETRY;
         }
         if (issue_rc != 0) {
-            token->error = issue_rc;
-            token->phase = PAGE_CACHE_READ_PHASE_ERROR;
-            if (token->cache_slot_lock_held) {
-                cache.cache_pages[token->cache_slot].page_take_lock.store(
+            page_request->error = issue_rc;
+            page_request->phase = PAGE_CACHE_READ_PHASE_ERROR;
+            if (page_request->cache_slot_lock_held) {
+                cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                     UNLOCKED, simt::memory_order_release);
-                token->cache_slot_lock_held = false;
+                page_request->cache_slot_lock_held = false;
             }
             pages[page_index].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
@@ -4433,24 +4433,24 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         }
 
         read_io_cnt.fetch_add(1, simt::memory_order_relaxed);
-        token->phase = PAGE_CACHE_READ_PHASE_IN_FLIGHT;
+        page_request->phase = PAGE_CACHE_READ_PHASE_IN_FLIGHT;
         return PAGE_CACHE_READ_PENDING;
     }
 
-    if (token->phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
+    if (page_request->phase == PAGE_CACHE_READ_PHASE_IN_FLIGHT) {
         GpuCompletionDesc completion = {};
         bool done = false;
 
         page_cache_remote_progress_completion_queue_with_transient_owner(
             &cache,
-            token->request.remote_queue,
+            page_request->request.remote_queue,
             progress_budget == 0 ? 1 : progress_budget,
             page_cache_remote_progress_thread_tag());
 
         int finish_rc = page_cache_remote_try_finish_request(
             &cache,
-            token->request.remote_queue,
-            &token->request,
+            page_request->request.remote_queue,
+            &page_request->request,
             &completion,
             &done);
         if (!done && finish_rc == 0) {
@@ -4459,12 +4459,12 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         if (finish_rc != 0 || !done ||
             (completion.flags & BAM_NVMF_CPL_F_DONE) == 0 ||
             completion.bytes_done != cache.page_size) {
-            token->error = finish_rc != 0 ? finish_rc : -EIO;
-            token->phase = PAGE_CACHE_READ_PHASE_ERROR;
-            if (token->cache_slot_lock_held) {
-                cache.cache_pages[token->cache_slot].page_take_lock.store(
+            page_request->error = finish_rc != 0 ? finish_rc : -EIO;
+            page_request->phase = PAGE_CACHE_READ_PHASE_ERROR;
+            if (page_request->cache_slot_lock_held) {
+                cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                     UNLOCKED, simt::memory_order_release);
-                token->cache_slot_lock_held = false;
+                page_request->cache_slot_lock_held = false;
             }
             pages[page_index].state.fetch_and(
                 DISABLE_BUSY_MASK, simt::memory_order_release);
@@ -4474,29 +4474,29 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         /* Completion is the data-visibility boundary.  VALID must be the last
          * publication observed by followers of this logical page. */
         __threadfence_system();
-        pages[page_index].offset = token->cache_slot;
-        if (token->cache_slot_lock_held) {
-            cache.cache_pages[token->cache_slot].page_take_lock.store(
+        pages[page_index].offset = page_request->cache_slot;
+        if (page_request->cache_slot_lock_held) {
+            cache.cache_pages[page_request->cache_slot].page_take_lock.store(
                 UNLOCKED, simt::memory_order_release);
-            token->cache_slot_lock_held = false;
+            page_request->cache_slot_lock_held = false;
         }
         pages[page_index].state.fetch_xor(
             DISABLE_BUSY_ENABLE_VALID, simt::memory_order_release);
-        token->phase = PAGE_CACHE_READ_PHASE_READY;
-        *page_out = token->cache_slot;
+        page_request->phase = PAGE_CACHE_READ_PHASE_READY;
+        *page_out = page_request->cache_slot;
         return PAGE_CACHE_READ_READY;
     }
 
-    if (token->phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
+    if (page_request->phase == PAGE_CACHE_READ_PHASE_FOLLOWER) {
         const uint32_t state = pages[page_index].state.load(
             simt::memory_order_acquire);
         const uint32_t page_state =
             (state >> (CNT_SHIFT + 1)) & 0x03;
 
         if (page_state == V_NB) {
-            token->cache_slot = pages[page_index].offset;
-            token->phase = PAGE_CACHE_READ_PHASE_READY;
-            *page_out = token->cache_slot;
+            page_request->cache_slot = pages[page_index].offset;
+            page_request->phase = PAGE_CACHE_READ_PHASE_READY;
+            *page_out = page_request->cache_slot;
             return PAGE_CACHE_READ_READY;
         }
         if (page_state == NV_B || page_state == V_B) {
@@ -4506,14 +4506,14 @@ PageCacheReadStatus range_d_t<T>::poll_page_read_async(
         /* The owner failed before publishing the page.  Drop this follower's
          * pin so the scheduler can start a fresh miss attempt. */
         pages[page_index].state.fetch_sub(1, simt::memory_order_release);
-        token->pin_held = false;
-        token->owner = false;
-        token->phase = PAGE_CACHE_READ_PHASE_NONE;
+        page_request->pin_held = false;
+        page_request->owner = false;
+        page_request->phase = PAGE_CACHE_READ_PHASE_NONE;
         return PAGE_CACHE_READ_RETRY;
     }
 
-    if (token->phase == PAGE_CACHE_READ_PHASE_READY) {
-        *page_out = token->cache_slot;
+    if (page_request->phase == PAGE_CACHE_READ_PHASE_READY) {
+        *page_out = page_request->cache_slot;
         return PAGE_CACHE_READ_READY;
     }
 
@@ -4529,48 +4529,48 @@ PageCacheReadStatus range_d_t<T>::try_acquire_page_async(
     const uint32_t logical_access_count,
     const uint32_t miss_access_count,
     const bool write,
-    PageCacheReadToken* token,
+    PageRequest* page_request,
     uint32_t* page_out) {
-    if (token == nullptr || page_out == nullptr || pg >= page_count ||
+    if (page_request == nullptr || page_out == nullptr || pg >= page_count ||
         logical_access_count == 0 ||
         miss_access_count > logical_access_count) {
         return PAGE_CACHE_READ_ERROR;
     }
 
-    if (token->pin_held) {
-        return poll_page_read_async(token, 8, page_out);
+    if (page_request->pin_held) {
+        return poll_page_read_async(page_request, 8, page_out);
     }
 
-    token->logical_page = pg;
-    token->range_id = range_id;
-    token->queue_hint = queue;
-    token->cache_slot = 0;
-    token->error = 0;
-    token->owner = false;
-    token->write = write;
-    token->cache_slot_lock_held = false;
-    token->victim_writeback_done = false;
-    token->victim_range = 0;
-    token->victim_page = 0;
-    token->phase = PAGE_CACHE_READ_PHASE_NONE;
-    token->request = {};
+    page_request->logical_page = pg;
+    page_request->range_id = range_id;
+    page_request->queue_hint = queue;
+    page_request->cache_slot = 0;
+    page_request->error = 0;
+    page_request->owner = false;
+    page_request->write = write;
+    page_request->cache_slot_lock_held = false;
+    page_request->victim_writeback_done = false;
+    page_request->victim_range = 0;
+    page_request->victim_page = 0;
+    page_request->phase = PAGE_CACHE_READ_PHASE_NONE;
+    page_request->request = {};
 
-    if (!token->logical_access_counted) {
+    if (!page_request->logical_access_counted) {
         access_cnt.fetch_add(logical_access_count, simt::memory_order_relaxed);
-        token->logical_access_counted = true;
+        page_request->logical_access_counted = true;
     }
 
     const uint32_t observed = pages[pg].state.fetch_add(
         1, simt::memory_order_acquire);
-    token->pin_held = true;
+    page_request->pin_held = true;
     const uint32_t observed_page_state =
         (observed >> (CNT_SHIFT + 1)) & 0x03;
 
     if (observed_page_state == V_NB) {
         hit_cnt.fetch_add(logical_access_count, simt::memory_order_relaxed);
-        token->cache_slot = pages[pg].offset;
-        token->phase = PAGE_CACHE_READ_PHASE_READY;
-        *page_out = token->cache_slot;
+        page_request->cache_slot = pages[pg].offset;
+        page_request->phase = PAGE_CACHE_READ_PHASE_READY;
+        *page_out = page_request->cache_slot;
         return PAGE_CACHE_READ_READY;
     }
 
@@ -4581,13 +4581,13 @@ PageCacheReadStatus range_d_t<T>::try_acquire_page_async(
             (before_busy >> (CNT_SHIFT + 1)) & 0x03;
 
         if ((before_busy & BUSY) == 0 && before_busy_page_state == NV_NB) {
-            if (!token->logical_miss_counted) {
+            if (!page_request->logical_miss_counted) {
                 miss_cnt.fetch_add(
                     miss_access_count, simt::memory_order_relaxed);
                 hit_cnt.fetch_add(
                     logical_access_count - miss_access_count,
                     simt::memory_order_relaxed);
-                token->logical_miss_counted = true;
+                page_request->logical_miss_counted = true;
             }
             uint32_t cache_slot = 0;
             uint64_t victim_range = 0;
@@ -4606,22 +4606,22 @@ PageCacheReadStatus range_d_t<T>::try_acquire_page_async(
                 pages[pg].state.fetch_and(
                     DISABLE_BUSY_MASK, simt::memory_order_release);
                 pages[pg].state.fetch_sub(1, simt::memory_order_release);
-                token->pin_held = false;
-                token->phase = PAGE_CACHE_READ_PHASE_NONE;
+                page_request->pin_held = false;
+                page_request->phase = PAGE_CACHE_READ_PHASE_NONE;
                 return slot_rc == -EAGAIN ? PAGE_CACHE_READ_RETRY :
                                             PAGE_CACHE_READ_ERROR;
             }
 
-            token->owner = true;
-            token->cache_slot = cache_slot;
-            token->victim_range = victim_range;
-            token->victim_page = victim_page;
-            token->cache_slot_lock_held = slot_lock_held;
-            token->phase = victim_dirty ?
+            page_request->owner = true;
+            page_request->cache_slot = cache_slot;
+            page_request->victim_range = victim_range;
+            page_request->victim_page = victim_page;
+            page_request->cache_slot_lock_held = slot_lock_held;
+            page_request->phase = victim_dirty ?
                 PAGE_CACHE_READ_PHASE_EVICT_NEEDS_SUBMIT :
                 PAGE_CACHE_READ_PHASE_NEEDS_SUBMIT;
             pages[pg].offset = cache_slot;
-            return poll_page_read_async(token, 8, page_out);
+            return poll_page_read_async(page_request, 8, page_out);
         }
 
         if ((before_busy & BUSY) == 0) {
@@ -4630,15 +4630,15 @@ PageCacheReadStatus range_d_t<T>::try_acquire_page_async(
         }
     }
 
-    if (!token->logical_miss_counted) {
+    if (!page_request->logical_miss_counted) {
         /* A BUSY page already has an owner.  The blocking implementation
          * accounts followers as hits once that owner's fill completes. */
         hit_cnt.fetch_add(logical_access_count, simt::memory_order_relaxed);
-        token->logical_miss_counted = true;
+        page_request->logical_miss_counted = true;
     }
 
-    token->phase = PAGE_CACHE_READ_PHASE_FOLLOWER;
-    return poll_page_read_async(token, 8, page_out);
+    page_request->phase = PAGE_CACHE_READ_PHASE_FOLLOWER;
+    return poll_page_read_async(page_request, 8, page_out);
 }
 
 template <typename T>
@@ -4649,43 +4649,43 @@ PageCacheReadStatus range_d_t<T>::try_acquire_page_read_async(
     const uint32_t queue,
     const uint32_t logical_access_count,
     const uint32_t miss_access_count,
-    PageCacheReadToken* token,
+    PageRequest* page_request,
     uint32_t* page_out) {
     return try_acquire_page_async(pg,
                                   queue,
                                   logical_access_count,
                                   miss_access_count,
                                   false,
-                                  token,
+                                  page_request,
                                   page_out);
 }
 
 template <typename T>
 __forceinline__
 __device__
-void range_d_t<T>::release_page_read_async(PageCacheReadToken* token) const {
-    release_page_async(token);
+void range_d_t<T>::release_page_read_async(PageRequest* page_request) const {
+    release_page_async(page_request);
 }
 
 template <typename T>
 __forceinline__
 __device__
-void range_d_t<T>::release_page_async(PageCacheReadToken* token) const {
-    if (token == nullptr) {
+void range_d_t<T>::release_page_async(PageRequest* page_request) const {
+    if (page_request == nullptr) {
         return;
     }
-    if (token->pin_held && token->logical_page < page_count) {
-        if (token->write) {
+    if (page_request->pin_held && page_request->logical_page < page_count) {
+        if (page_request->write) {
             /* All writers have finished touching the pinned cache page before
              * publishing DIRTY and making the pin evictable. */
             __threadfence();
-            pages[token->logical_page].state.fetch_or(
+            pages[page_request->logical_page].state.fetch_or(
                 DIRTY, simt::memory_order_release);
         }
-        pages[token->logical_page].state.fetch_sub(
+        pages[page_request->logical_page].state.fetch_sub(
             1, simt::memory_order_release);
     }
-    *token = {};
+    *page_request = {};
 }
 
 

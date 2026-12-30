@@ -506,7 +506,7 @@ void random_remote_access_kernel(page_cache_d_t* pc,
     }
 }
 
-struct RemoteAsyncPending {
+struct BlockTask {
     PageCacheRemoteRequest request;
     uint64_t context_id;
     uint64_t generation;
@@ -555,7 +555,7 @@ void gpu_direct_async_kernel(page_cache_d_t* pc,
 
     const uint32_t sector_size = pc->remote_sector_size;
     const uint64_t n_blocks = req_size / sector_size;
-    RemoteAsyncPending pending[AsyncDepth] = {};
+    BlockTask pending[AsyncDepth] = {};
     uint32_t owned_slot_count = 0;
     for (uint64_t context_id = tid;
          context_id < async_window && owned_slot_count < AsyncDepth;
